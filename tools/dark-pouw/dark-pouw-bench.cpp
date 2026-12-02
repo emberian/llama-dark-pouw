@@ -493,6 +493,30 @@ int main(int argc, char ** argv) {
                (long long) N, L, cp.n_planes, (unsigned long long) cp.q, (unsigned long long) cp.delta, t_wleaves);
 #ifdef DPW_HAVE_GPU
         gpu_weight * gw = g ? gpu_weight_upload(g, lw.w) : nullptr;
+        if (gw && getenv("DPW_BENCH_SETTLE") != nullptr) {
+            // GPU settle probe W^T v mod (P61, M61) vs weight_probe_products_cpu: everyday_80 (2 probes, P61 only) and
+            // standard_128 (3 probes, P61 x M61) shapes, best of max(reps, 10) device timestamps.
+            std::mt19937_64 srng(77);
+            const uint64_t m61v = (1ULL << 61) - 1;
+            for (int cfg = 0; cfg < 2; ++cfg) {
+                const int npr = cfg == 0 ? 2 : 3;
+                std::vector<uint64_t> vp((size_t) N * npr), vm(cfg ? (size_t) N * npr : 0);
+                for (auto & x : vp) x = srng() % P61_PRIME;
+                for (auto & x : vm) x = srng() % m61v;
+                std::vector<uint64_t> gp, gm, rp, rm;
+                std::string perr;
+                double best_settle = 1e30;
+                bool ok = true;
+                for (int r = 0; r < std::max(reps, 10) && ok; ++r) {
+                    double gms = 0.0;
+                    ok = gpu_weight_probe_products(g, gw, npr, vp.data(), cfg ? vm.data() : nullptr, gp, gm, &gms, perr);
+                    best_settle = std::min(best_settle, gms);
+                }
+                weight_probe_products_cpu(lw.w, npr, vp.data(), cfg ? vm.data() : nullptr, rp, rm);
+                printf("  settle probe nprobe=%d m61=%d: gpu %.4f ms %s\n", npr, cfg, best_settle,
+                       !ok ? perr.c_str() : (gp == rp && gm == rm ? "MATCH" : "MISMATCH"));
+            }
+        }
 #endif
         for (const int64_t T : Ts) {
             const int64_t M = (T + pad - 1) / pad * pad;

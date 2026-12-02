@@ -1,5 +1,6 @@
 // GPU O(K N) settlement probe product: partial sums of W^T * vp mod P61 (and optionally W^T * vm mod M61).
-// Scalar register accumulators (zero dynamic array indexing -> zero scratch spills on RDNA2).
+// Scalar register accumulators (zero dynamic array indexing -> zero scratch spills on RDNA2); branchless sign select
+// and one lazy fold per 8-row batch (no per-row compare/subtract, no trit-dependent divergence).
 #version 450
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_control_flow_attributes : require
@@ -61,12 +62,29 @@ uint64_t mul_m61_small(uint64_t v, uint qa) {
     return res;
 }
 
+// -v mod P (v < P).
+uint64_t neg_p61(uint64_t v) { return v == 0UL ? 0UL : P61 - v; }
+uint64_t neg_m61(uint64_t v) { return v == 0UL ? 0UL : M61 - v; }
+// x mod P61 for any x < 2^64: 2^61 = 2^54 - 1 (mod P61), and lo + hi (2^54 - 1) < 2^61 + 2^57 < 2 P61.
+uint64_t fold_p61(uint64_t x) {
+    const uint64_t hi = x >> 61;
+    const uint64_t s = (x & M61) + (hi << 54) - hi;
+    return s >= P61 ? s - P61 : s;
+}
+// x mod M61 for any x < 2^64: 2^61 = 1 (mod M61), and lo + hi < 2^61 + 8.
+uint64_t fold_m61(uint64_t x) {
+    const uint64_t s = (x & M61) + (x >> 61);
+    return s >= M61 ? s - M61 : s;
+}
+
 uint byte_at_wq(uint idx) { return (wq[idx >> 2] >> (8u * (idx & 3u))) & 255u; }
 
 shared uint     s_wb[B * 7];
 shared int      s_sgn[B];
 shared uint64_t s_vp0[B], s_vp1[B], s_vp2[B];
 shared uint64_t s_vm0[B], s_vm1[B], s_vm2[B];
+shared uint64_t s_np0[B], s_np1[B], s_np2[B];
+shared uint64_t s_nm0[B], s_nm1[B], s_nm2[B];
 
 void main() {
     const uint l = gl_WorkGroupID.x;
@@ -114,64 +132,54 @@ void main() {
             const int qv = has_q ? (int(byte_at_wq(row * kt + l) << 24) >> 24) : 1;
             s_sgn[e] = qv < 0 ? -1 : (qv > 0 ? 1 : 0);
             const uint qa = uint(abs(qv));
-            s_vp0[e] = mul_p61_small(vp[row * 4u + 0u], qa);
-            s_vp1[e] = mul_p61_small(vp[row * 4u + 1u], qa);
-            if (p3) s_vp2[e] = mul_p61_small(vp[row * 4u + 2u], qa);
+            // Positive and negated (P - v) multiples, so the inner loop is one branchless select + add per probe.
+            const uint64_t v0 = mul_p61_small(vp[row * 4u + 0u], qa);
+            const uint64_t v1 = mul_p61_small(vp[row * 4u + 1u], qa);
+            s_vp0[e] = v0; s_np0[e] = neg_p61(v0);
+            s_vp1[e] = v1; s_np1[e] = neg_p61(v1);
+            if (p3) {
+                const uint64_t v2 = mul_p61_small(vp[row * 4u + 2u], qa);
+                s_vp2[e] = v2; s_np2[e] = neg_p61(v2);
+            }
             if (has_m61) {
-                s_vm0[e] = mul_m61_small(vm[row * 4u + 0u], qa);
-                s_vm1[e] = mul_m61_small(vm[row * 4u + 1u], qa);
-                if (p3) s_vm2[e] = mul_m61_small(vm[row * 4u + 2u], qa);
+                const uint64_t m0 = mul_m61_small(vm[row * 4u + 0u], qa);
+                const uint64_t m1 = mul_m61_small(vm[row * 4u + 1u], qa);
+                s_vm0[e] = m0; s_nm0[e] = neg_m61(m0);
+                s_vm1[e] = m1; s_nm1[e] = neg_m61(m1);
+                if (p3) {
+                    const uint64_t m2 = mul_m61_small(vm[row * 4u + 2u], qa);
+                    s_vm2[e] = m2; s_nm2[e] = neg_m61(m2);
+                }
             }
         }
         barrier();
 
-        if (!has_m61) {
-            for (uint b = 0u; b < cnt; ++b) {
-                const int sgn = s_sgn[b];
-                if (sgn == 0) continue;
-                const uint bv = (s_wb[b * 7u + woff] >> bsh) & 255u;
-                const int tr = int((((bv * pw) & 255u) * 3u) >> 8) - 1;
-                const int ts = tr * sgn;
-                if (ts > 0) {
-                    ap0 = add_p61(ap0, s_vp0[b]);
-                    ap1 = add_p61(ap1, s_vp1[b]);
-                    if (p3) ap2 = add_p61(ap2, s_vp2[b]);
-                } else if (ts < 0) {
-                    ap0 = sub_p61(ap0, s_vp0[b]);
-                    ap1 = sub_p61(ap1, s_vp1[b]);
-                    if (p3) ap2 = sub_p61(ap2, s_vp2[b]);
-                }
+        // Lazy reduction: every selected term is < 2^61, so the <= B = 8 terms of one batch sum below 2^64 without
+        // reduction; one fold per batch replaces a compare + conditional subtract per row. The sign select is
+        // branchless, so lanes with different trits no longer diverge.
+        uint64_t lp0 = 0UL, lp1 = 0UL, lp2 = 0UL;
+        uint64_t lm0 = 0UL, lm1 = 0UL, lm2 = 0UL;
+        for (uint b = 0u; b < cnt; ++b) {
+            const uint bv = (s_wb[b * 7u + woff] >> bsh) & 255u;
+            const int tr = int((((bv * pw) & 255u) * 3u) >> 8) - 1;
+            const int ts = tr * s_sgn[b];
+            const bool pos = ts > 0, neg = ts < 0;
+            lp0 += pos ? s_vp0[b] : (neg ? s_np0[b] : 0UL);
+            lp1 += pos ? s_vp1[b] : (neg ? s_np1[b] : 0UL);
+            if (p3) lp2 += pos ? s_vp2[b] : (neg ? s_np2[b] : 0UL);
+            if (has_m61) {
+                lm0 += pos ? s_vm0[b] : (neg ? s_nm0[b] : 0UL);
+                lm1 += pos ? s_vm1[b] : (neg ? s_nm1[b] : 0UL);
+                if (p3) lm2 += pos ? s_vm2[b] : (neg ? s_nm2[b] : 0UL);
             }
-        } else if (p3) {
-            for (uint b = 0u; b < cnt; ++b) {
-                const int sgn = s_sgn[b];
-                if (sgn == 0) continue;
-                const uint bv = (s_wb[b * 7u + woff] >> bsh) & 255u;
-                const int tr = int((((bv * pw) & 255u) * 3u) >> 8) - 1;
-                const int ts = tr * sgn;
-                if (ts > 0) {
-                    ap0 = add_p61(ap0, s_vp0[b]); ap1 = add_p61(ap1, s_vp1[b]); ap2 = add_p61(ap2, s_vp2[b]);
-                    am0 = add_m61(am0, s_vm0[b]); am1 = add_m61(am1, s_vm1[b]); am2 = add_m61(am2, s_vm2[b]);
-                } else if (ts < 0) {
-                    ap0 = sub_p61(ap0, s_vp0[b]); ap1 = sub_p61(ap1, s_vp1[b]); ap2 = sub_p61(ap2, s_vp2[b]);
-                    am0 = sub_m61(am0, s_vm0[b]); am1 = sub_m61(am1, s_vm1[b]); am2 = sub_m61(am2, s_vm2[b]);
-                }
-            }
-        } else {
-            for (uint b = 0u; b < cnt; ++b) {
-                const int sgn = s_sgn[b];
-                if (sgn == 0) continue;
-                const uint bv = (s_wb[b * 7u + woff] >> bsh) & 255u;
-                const int tr = int((((bv * pw) & 255u) * 3u) >> 8) - 1;
-                const int ts = tr * sgn;
-                if (ts > 0) {
-                    ap0 = add_p61(ap0, s_vp0[b]); ap1 = add_p61(ap1, s_vp1[b]);
-                    am0 = add_m61(am0, s_vm0[b]); am1 = add_m61(am1, s_vm1[b]);
-                } else if (ts < 0) {
-                    ap0 = sub_p61(ap0, s_vp0[b]); ap1 = sub_p61(ap1, s_vp1[b]);
-                    am0 = sub_m61(am0, s_vm0[b]); am1 = sub_m61(am1, s_vm1[b]);
-                }
-            }
+        }
+        ap0 = add_p61(ap0, fold_p61(lp0));
+        ap1 = add_p61(ap1, fold_p61(lp1));
+        if (p3) ap2 = add_p61(ap2, fold_p61(lp2));
+        if (has_m61) {
+            am0 = add_m61(am0, fold_m61(lm0));
+            am1 = add_m61(am1, fold_m61(lm1));
+            if (p3) am2 = add_m61(am2, fold_m61(lm2));
         }
         barrier();
     }
