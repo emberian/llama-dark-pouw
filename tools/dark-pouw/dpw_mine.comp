@@ -98,7 +98,7 @@ const uint64_t RC[12] = uint64_t[12](
 uint64_t rotl(uint64_t x, uint s) { return (x << s) | (x >> (64u - s)); }
 
 void keccak_p12(inout uint64_t a[25]) {
-    [[unroll]] for (int rnd = 0; rnd < 12; ++rnd) {
+    [[dont_unroll]] for (int rnd = 0; rnd < 12; ++rnd) {
         uint64_t c0 = a[0] ^ a[5] ^ a[10] ^ a[15] ^ a[20];
         uint64_t c1 = a[1] ^ a[6] ^ a[11] ^ a[16] ^ a[21];
         uint64_t c2 = a[2] ^ a[7] ^ a[12] ^ a[17] ^ a[22];
