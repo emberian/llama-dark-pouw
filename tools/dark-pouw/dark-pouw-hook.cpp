@@ -14,6 +14,9 @@
 //   DPW_PAD=16|128         job rows = T rounded up to 16 (default) or to 128
 //   DPW_NONLIN=0|1         RMS_NORM, SILU, SWIGLU, SOFT_MAX through three custodian processes (DPW_NONLIN_BIN,
 //                          DPW_NONLIN_THREADS=2); DPW_NONLIN_CHECK=n compares every n-th call per op with f32 (measurement)
+//   DPW_CUSTODIAN_ENDPOINTS=h0:p0,h1:p1,h2:p2  with DPW_NONLIN=1: use three already-running remote custodians over an
+//                          authenticated encrypted TCP channel (DPW_CUSTODIAN_PSK_FILE, 32 raw bytes or 64 hex digits)
+//                          instead of spawning DPW_NONLIN_BIN; each custodian is sent only its own share stream
 //   DPW_DENOISE=auto|rank|rows  denoise path (auto: n_out-row path below 128 active rows; rank: the E_R B' path always)
 //   DPW_OVERLAP=0|1        run the hooked matmuls that read one input (llama lists them on the first node) as one
 //                          pipeline: one call's CPU phases while its sibling mines on the GPU (default 1)
@@ -115,6 +118,8 @@ struct state {
     bool nonlin = false;
     int nonlin_threads = 2, nonlin_check_every = 0;
     std::string nonlin_bin;
+    std::vector<std::string> custodian_endpoints; // DPW_CUSTODIAN_ENDPOINTS: remote TCP custodians instead of spawned ones
+    std::string custodian_psk_file;
     dnl_client * dnl = nullptr;
     std::map<const ggml_tensor *, struct nl_rec> nl_recs;
     std::map<const void *, sealed_tensor_entry> sealed_shares;
@@ -1183,7 +1188,11 @@ void nl_compute(ggml_tensor * dst, void * data, void *) {
     std::lock_guard<std::mutex> lk(S->mu);
     const nl_rec & r = *(const nl_rec *) data;
     if (!S->dnl) {
-        S->dnl = new dnl_client(S->nonlin_bin, S->nonlin_threads);
+        if (!S->custodian_endpoints.empty()) {
+            S->dnl = new dnl_client(S->custodian_endpoints, chan_key_from_file(S->custodian_psk_file));
+        } else {
+            S->dnl = new dnl_client(S->nonlin_bin, S->nonlin_threads);
+        }
     }
     const int k = r.kind;
     S->nl_calls[k]++;
@@ -1394,7 +1403,16 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
         S->nonlin = env_int("DPW_NONLIN", 0) != 0;
         S->nonlin_threads = env_int("DPW_NONLIN_THREADS", 2);
         S->nonlin_check_every = env_int("DPW_NONLIN_CHECK", 0);
-        if (S->nonlin) {
+        if (const char * eps = getenv("DPW_CUSTODIAN_ENDPOINTS")) {
+            std::stringstream ss(eps);
+            for (std::string e; std::getline(ss, e, ',');) S->custodian_endpoints.push_back(e);
+            const char * psk = getenv("DPW_CUSTODIAN_PSK_FILE");
+            if (S->custodian_endpoints.size() != 3 || !psk) {
+                GGML_ABORT("dark-pouw: DPW_CUSTODIAN_ENDPOINTS=host0:port0,host1:port1,host2:port2 needs DPW_CUSTODIAN_PSK_FILE");
+            }
+            S->custodian_psk_file = psk;
+        }
+        if (S->nonlin && S->custodian_endpoints.empty()) {
             const char * b = getenv("DPW_NONLIN_BIN");
             if (!b) {
                 GGML_ABORT("dark-pouw: DPW_NONLIN=1 needs DPW_NONLIN_BIN (the dark_custodiand binary of the dark-pouw crate)");

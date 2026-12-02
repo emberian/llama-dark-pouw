@@ -1,6 +1,6 @@
 # Dark-PoUW miner (CPU reference + NEON/AVX2, optional Metal or Vulkan kernel) and tools. Opt-in: -DLLAMA_DARK_POUW=ON
 
-set(DPW_SOURCES dark-pouw.cpp dark-nonlin-client.cpp)
+set(DPW_SOURCES dark-pouw.cpp dark-nonlin-client.cpp dark-custodian-channel.cpp zero-custodian.cpp)
 set(DPW_GPU "")
 if (APPLE AND GGML_METAL)
     set(DPW_GPU metal)
@@ -136,6 +136,12 @@ target_compile_definitions(llama-dark-pouw-test-metal-emu-256 PRIVATE DPW_NT=256
 
 add_executable(llama-dark-pouw-bench dark-pouw-bench.cpp)
 target_link_libraries(llama-dark-pouw-bench PRIVATE dark-pouw ggml)
+
+add_executable(llama-dark-pouw-test-custodian-tcp test-custodian-tcp.cpp)
+target_link_libraries(llama-dark-pouw-test-custodian-tcp PRIVATE dark-pouw)
+
+add_executable(llama-dark-pouw-test-zc test-zero-custodian.cpp)
+target_link_libraries(llama-dark-pouw-test-zc PRIVATE dark-pouw)
 
 add_executable(llama-dark-pouw-test-cmlwe test-cmlwe.cpp)
 target_link_libraries(llama-dark-pouw-test-cmlwe PRIVATE dark-pouw)

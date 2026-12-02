@@ -6,6 +6,8 @@
 // at the client.
 #pragma once
 
+#include "dark-custodian-channel.h"
+
 #include <array>
 #include <cstdint>
 #include <string>
@@ -44,6 +46,10 @@ class dnl_client {
     // Spawns `bin --custodian i --dir <fresh dir> --threads n` for i = 0, 1, 2 and waits for their READY. Aborts on
     // failure.
     dnl_client(const std::string & bin, int threads);
+    // Remote mode: connects to three already-running custodians over TCP (`host:port` each, index = party) and runs the
+    // authenticated encrypted channel of dark-custodian-channel.h under `psk`. No process is spawned and this process
+    // never holds a custodian's key material; each custodian is sent only its own share stream.
+    dnl_client(const std::vector<std::string> & endpoints, const chan_key & psk);
     ~dnl_client();
 
     // Share-native API: sends sealed 3-custodian F_p61 shares directly per custodian (zero client cleartext Z/amax/row-max).
@@ -81,7 +87,7 @@ class dnl_client {
     std::vector<link *> links;
     std::vector<int> pids;
     std::string dir;
-    bool done = false;
+    bool done = false, remote = false;
     uint64_t rng_ctr = 0;
     uint8_t rng_seed[32];
 

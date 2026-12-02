@@ -11,6 +11,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <fstream>
 #include <spawn.h>
 #include <sys/socket.h>
@@ -154,6 +157,7 @@ std::vector<uint8_t> dnl_encode_shares_frame(dnl_op op, int64_t rows, int64_t co
 struct dnl_client::link {
     int fd = -1;
     uint64_t sent = 0, recv = 0;
+    dark_chan * chan = nullptr; // remote custodians: authenticated encrypted frames
 
     void write_all(const void * p, size_t n) {
         const uint8_t * q = (const uint8_t *) p;
@@ -175,7 +179,13 @@ struct dnl_client::link {
             n -= (size_t) r;
         }
     }
+    ~link() { delete chan; }
     void send(const std::vector<uint8_t> & b) {
+        if (chan) {
+            chan->send(b);
+            sent = chan->sent;
+            return;
+        }
         uint8_t l[8];
         for (int i = 0; i < 8; ++i) l[i] = (uint8_t) ((uint64_t) b.size() >> (8 * i));
         write_all(l, 8);
@@ -183,6 +193,12 @@ struct dnl_client::link {
         sent += 8 + b.size();
     }
     std::vector<uint8_t> recv_frame() {
+        if (chan) {
+            std::vector<uint8_t> b;
+            if (!chan->recv(b)) GGML_ABORT("dark-nonlin: remote custodian link failed authentication or closed");
+            recv = chan->received;
+            return b;
+        }
         uint8_t l[8];
         read_all(l, 8);
         const uint64_t n = get_u64(l);
@@ -259,6 +275,46 @@ dnl_client::dnl_client(const std::string & bin, int threads) {
     }
 }
 
+dnl_client::dnl_client(const std::vector<std::string> & endpoints, const chan_key & psk) : remote(true) {
+    if (endpoints.size() != 3) GGML_ABORT("dark-nonlin: DPW_CUSTODIAN_ENDPOINTS needs exactly 3 host:port entries, got %zu", endpoints.size());
+    {
+        FILE * f = fopen("/dev/urandom", "rb");
+        GGML_ASSERT(f && fread(rng_seed, 1, 32, f) == 32);
+        fclose(f);
+    }
+    for (int i = 0; i < 3; ++i) {
+        const std::string & ep = endpoints[i];
+        const size_t c = ep.rfind(':');
+        if (c == std::string::npos || c == 0) GGML_ABORT("dark-nonlin: endpoint '%s' is not host:port", ep.c_str());
+        const std::string host = ep.substr(0, c), port = ep.substr(c + 1);
+        addrinfo hints{}, * res = nullptr;
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) GGML_ABORT("dark-nonlin: cannot resolve custodian %d at %s", i, ep.c_str());
+        int fd = -1;
+        for (addrinfo * a = res; a; a = a->ai_next) {
+            fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+            if (fd < 0) continue;
+            if (connect(fd, a->ai_addr, a->ai_addrlen) == 0) break;
+            close(fd);
+            fd = -1;
+        }
+        freeaddrinfo(res);
+        if (fd < 0) GGML_ABORT("dark-nonlin: cannot connect to custodian %d at %s (%s)", i, ep.c_str(), strerror(errno));
+        const int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+        link * l = new link();
+        l->fd = fd;
+        l->chan = dark_chan::client(fd, i, psk);
+        links.push_back(l);
+    }
+    for (link * l : links) {
+        const auto r = l->recv_frame();
+        if (std::string(r.begin(), r.end()) != "READY") GGML_ABORT("dark-nonlin: custodian did not send READY");
+    }
+}
+
 dnl_client::~dnl_client() {
     if (!done) finish();
     for (link * l : links) delete l;
@@ -282,6 +338,7 @@ std::vector<std::string> dnl_client::finish() {
         bytes_recv += l->recv;
         close(l->fd);
     }
+    if (remote) return out;
     for (int p : pids) {
         int st = 0;
         pid_t r;
