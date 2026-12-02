@@ -3611,21 +3611,33 @@ bool cmlwe_encrypt_prepared(const cmlwe_enc_prep & prep, const int32_t * x, cons
     ct.b_q.resize((size_t) t_tok * (size_t) k);
     ct.b.assign((size_t) np, std::vector<uint8_t>((size_t) t_tok * (size_t) k));
 
-    parallel_for(t_tok, [&](int64_t t) {
-        field_stream fe[3];
-        for (int p = 0; p < 3; ++p) {
-            ts h(ds::NOISE);
-            const char * tag = "cmlwe_3pc_e";
-            h.absorb(seed_e[p].data(), 32).absorb(tag, strlen(tag)).absorb_u32((uint32_t) p).absorb(ct.seed_a.data(), 32).absorb_u64(ct.batch).absorb_u32((uint32_t) t);
-            fe[p] = h.reader();
-        }
+    // Each custodian's noise row e_p[t] is its own TurboSHAKE stream, drawn in column order: sample the 3 T streams as
+    // independent tasks (the rejection sampler reads ~96 bytes per entry, so this is most of the encryption time),
+    // then combine over (row, column chunk). Same streams, same draw order: the ciphertext is bit-identical.
+    std::vector<int8_t> e3((size_t) 3 * (size_t) t_tok * (size_t) k);
+    parallel_for(3 * t_tok, [&](int64_t task) {
+        const int p = (int) (task % 3);
+        const int64_t t = task / 3;
+        ts h(ds::NOISE);
+        const char * tag = "cmlwe_3pc_e";
+        h.absorb(seed_e[p].data(), 32).absorb(tag, strlen(tag)).absorb_u32((uint32_t) p).absorb(ct.seed_a.data(), 32).absorb_u64(ct.batch).absorb_u32((uint32_t) t);
+        field_stream fe = h.reader();
+        int8_t * er = &e3[((size_t) t * 3 + (size_t) p) * (size_t) k];
         for (int64_t c = 0; c < k; ++c) {
+            er[c] = fe.next_mod(4) == 0 ? (int8_t) ((int) fe.next_mod(2) * 2 - 1) : (int8_t) 0;
+        }
+    });
+    const int64_t cchunk = 1024, ncc = (k + cchunk - 1) / cchunk;
+    parallel_for(t_tok * ncc, [&](int64_t task) {
+        const int64_t t = task / ncc;
+        const int64_t c_beg = (task % ncc) * cchunk, c_end = std::min(k, c_beg + cchunk);
+        const int8_t * e0 = &e3[((size_t) t * 3 + 0) * (size_t) k];
+        const int8_t * e1 = &e3[((size_t) t * 3 + 1) * (size_t) k];
+        const int8_t * e2 = &e3[((size_t) t * 3 + 2) * (size_t) k];
+        for (int64_t c = c_beg; c < c_end; ++c) {
             const size_t q = (size_t) t * (size_t) k + (size_t) c;
             const int64_t xv = x[q];
-            int64_t e_sum = 0;
-            for (int p = 0; p < 3; ++p) {
-                e_sum += fe[p].next_mod(4) == 0 ? ((int) fe[p].next_mod(2) * 2 - 1) : 0;
-            }
+            const int64_t e_sum = (int64_t) e0[c] + (int64_t) e1[c] + (int64_t) e2[c];
             // sum_p (A S_p + Delta m_p + e_p) == (sum_p A S_p) + Delta * x + sum_p e_p (mod Q) identically.
             uint64_t s = prep.as_mod_q[0][q] + prep.as_mod_q[1][q];
             if (s >= Q) s -= Q;
