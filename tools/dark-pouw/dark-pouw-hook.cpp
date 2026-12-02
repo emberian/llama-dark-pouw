@@ -15,6 +15,8 @@
 //   DPW_NONLIN=0|1         RMS_NORM, SILU, SWIGLU, SOFT_MAX through three custodian processes (DPW_NONLIN_BIN,
 //                          DPW_NONLIN_THREADS=2); DPW_NONLIN_CHECK=n compares every n-th call per op with f32 (measurement)
 //   DPW_DENOISE=auto|rank|rows  denoise path (auto: n_out-row path below 128 active rows; rank: the E_R B' path always)
+//   DPW_OVERLAP=0|1        run the hooked matmuls that read one input (llama lists them on the first node) as one
+//                          pipeline: one call's CPU phases while its sibling mines on the GPU (default 1)
 //   DPW_COMBINE=3pc|client final combine: rotating-dealer joint rounding into custodian F_p61 shares (default), or
 //                          the client subtracts the three partials and rounds (single-party view of the phase)
 #include "dark-pouw.h"
@@ -35,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -146,6 +149,8 @@ struct state {
     std::set<int64_t> gpu_checked_m; // job row counts whose first plane was compared with the CPU miner
     std::set<int64_t> gpu_wonly_checked_m; // row counts whose first GPU denoise was compared with the CPU denoise
     double gpu_kernel_ms = 0;
+    bool overlap = true; // DPW_OVERLAP: run sibling calls (same input, listed by llama) as one CPU/GPU pipeline
+    uint64_t overlap_groups = 0, overlap_calls = 0, overlap_dropped = 0;
 };
 
 state * S = nullptr;
@@ -266,33 +271,84 @@ bool is_direct_nonlin_producer(const char * name) {
     return k == "ffn_gate.weight" || k == "ffn_up.weight" || k == "ffn_gate_up.weight";
 }
 
-void compute_mlwe(weight_entry & we, const ggml_tensor * wt, const std::vector<int32_t> & xi, int64_t T, uint64_t call,
-                  phase_sum & ms, double & setup_in_call, bool seal_only, cmlwe_shares & sh, std::vector<int64_t> & z) {
-    const auto & w = we.w;
+// One routed matmul, from quantization to the rescaled output. The MLWE path runs in stages so that a group of sibling
+// calls can share the machine: llama lists in dst->src[2..] the weights of the later hooked matmuls of the graph that read
+// the same input with no other hooked matmul between them, and run_group() runs those calls as a pipeline on this one
+// thread. Call i + 1's quantization, encryption and commitment run while call i mines on the GPU; call i's denoise, tile
+// proof, settlement and custodian decryption run while call i + 1 mines. Call numbers, headers (each header still takes
+// the ticket chain after the call before it), mining, verification and every check run in the same order as one call
+// after another, under each weight's own key: the transcript and the outputs are the ones the calls make one by one.
+struct routed_call {
+    weight_entry * we = nullptr;
+    const ggml_tensor * wt = nullptr;
+    const float * x = nullptr;
+    float * y = nullptr;         // the leader's node output, or y_stash for a sibling until its own node runs
+    std::vector<float> y_stash;
+    int64_t T = 0;
+    uint64_t call = 0;
+    bool seal_only = false;
+    double t_start = 0, setup_in_call = 0;
+    phase_sum ms;
+    std::vector<int32_t> xi;
+    std::vector<float> sx;
+    std::vector<int64_t> z;
+    cmlwe_shares sh;
+    // MLWE stages
+    cmlwe_ct ct;
+    const cmlwe_hints * hp = nullptr;
+    job jb;
+    header h;
+    bool do_settle = false, fused_denoise = false, use_gpu_batch = false, split = false, in_flight = false;
+    std::vector<plane_prep> pps;
+    std::vector<std::vector<uint8_t>> d_rows, yp, c_primes;
+    lift_prep lp;
+#ifdef DPW_HAVE_GPU
+    gpu_batch_out bout; // the whole batch, or its first half while the second is in flight
+#endif
+    mine_stats st_all;
+    int best_t = -1;
+    bool have_gpu_lift = false;
+    std::vector<int32_t> gpu_lift_acc;
+    double gpu_ms = 0;
+    bool grouped = false;
+};
+
+// sibling calls a group's first node computed, in node order, with the input they read
+struct sibling_stash {
+    std::deque<std::unique_ptr<routed_call>> calls;
+    const void * x_data = nullptr;
+    std::vector<uint8_t> x;
+} g_sib;
+
+// 2. encryption under this weight's own Compact-MLWE key (independent 65,536-row budget per tensor)
+void mlwe_encrypt(routed_call & rc) {
+    weight_entry & we = *rc.we;
     const auto & cp = we.cp;
-    const int64_t K = w.k, N = w.n;
-    double t0;
-    // 2. encryption under this weight's own Compact-MLWE key (independent 65,536-row budget per tensor)
-    t0 = now_ms();
+    const int64_t K = we.w.k, T = rc.T;
+    const double t0 = now_ms();
     cmlwe_key & key = we.key;
     if (key.k != K || key.rows_used + (uint64_t) T > CMLWE_SAMPLE_CAP) {
         const size_t old_kb = key.bytes();
         if (key.k == K) S->rekeys++;
         const int d = S->d_lwe > 0 ? S->d_lwe : min_secure_d_lwe(cp.n_planes, S->sec);
-        if (!cmlwe_keygen(key, K, d, cp, draw("cmlwe/keygen", call), S->sec)) {
-            GGML_ABORT("dark-pouw: refusing Compact-MLWE key for %s (K=%lld): %s (DPW_D_LWE)", wt->name, (long long) K,
+        if (!cmlwe_keygen(key, K, d, cp, draw("cmlwe/keygen", rc.call), S->sec)) {
+            GGML_ABORT("dark-pouw: refusing Compact-MLWE key for %s (K=%lld): %s (DPW_D_LWE)", rc.wt->name, (long long) K,
                        cmlwe_d_lwe_refusal(d, cp.n_planes, S->sec).c_str());
         }
         S->keys_bytes_used = S->keys_bytes_used - old_kb + key.bytes();
     }
-    const digest se[3] = {draw("cmlwe/seed_e0", call), draw("cmlwe/seed_e1", call), draw("cmlwe/seed_e2", call)};
-    cmlwe_ct ct;
-    GGML_ASSERT(cmlwe_encrypt(key, xi.data(), T, draw("cmlwe/seed_a", call), se, ct));
-    ms.enc = now_ms() - t0;
+    const digest se[3] = {draw("cmlwe/seed_e0", rc.call), draw("cmlwe/seed_e1", rc.call), draw("cmlwe/seed_e2", rc.call)};
+    GGML_ASSERT(cmlwe_encrypt(key, rc.xi.data(), T, draw("cmlwe/seed_a", rc.call), se, rc.ct));
+    rc.ms.enc = now_ms() - t0;
+}
 
-    setup_in_call = 0;
-    // Precompute compact (int16 + sparse int32) custodian hints U_p = S_p W once per (weight, key generation) within budget.
-    // Uses GPU int8 x PTQ1_0 kernel directly on VRAM-resident we.gw when available.
+// Precompute compact (int16 + sparse int32) custodian hints U_p = S_p W once per (weight, key generation) within budget.
+// Uses GPU int8 x PTQ1_0 kernel directly on VRAM-resident we.gw when available, so it runs with no batch in flight.
+void mlwe_hints(routed_call & rc) {
+    weight_entry & we = *rc.we;
+    const auto & w = we.w;
+    const int64_t K = w.k, N = w.n;
+    cmlwe_key & key = we.key;
     if (we.hints.key_gen != key.gen && S->hint_budget_mb > 0) {
         const size_t approx_need = 3ull * (size_t) N * (size_t) key.d * sizeof(int16_t);
         const size_t old_b = we.hints.bytes();
@@ -329,10 +385,10 @@ void compute_mlwe(weight_entry & we, const ggml_tensor * wt, const std::vector<i
                 cmlwe_hints cpu_ref;
                 cmlwe_precompute_hints(key, w, cpu_ref, /*pack_i16=*/true, nullptr);
                 if (cpu_ref.u16 != we.hints.u16 || cpu_ref.overflow != we.hints.overflow) {
-                    GGML_ABORT("dark-pouw: GPU hint precompute differs from CPU reference on %s", wt->name);
+                    GGML_ABORT("dark-pouw: GPU hint precompute differs from CPU reference on %s", rc.wt->name);
                 }
                 S->gpu_hints_checked = true;
-                fprintf(stderr, "dark-pouw: GPU hint precompute matches CPU reference (%s)\n", wt->name);
+                fprintf(stderr, "dark-pouw: GPU hint precompute matches CPU reference (%s)\n", rc.wt->name);
             }
 #endif
             const size_t new_b = we.hints.bytes();
@@ -344,135 +400,156 @@ void compute_mlwe(weight_entry & we, const ggml_tensor * wt, const std::vector<i
             const double hms = now_ms() - th;
             we.setup_ms += hms;
             S->setup_ms += hms;
-            setup_in_call += hms;
+            rc.setup_in_call += hms;
         }
     }
-    const cmlwe_hints * hp = (we.hints.key_gen == key.gen) ? &we.hints : nullptr;
+    rc.hp = (we.hints.key_gen == key.gen) ? &we.hints : nullptr;
+}
 
-    // 3. miner: commitment over the ciphertext planes and the weight planes, header
-    t0 = now_ms();
-    const int64_t M = (T + S->pad - 1) / S->pad * S->pad;
-    job jb;
-    jb.m = M; jb.k = K; jb.n = N; jb.n_planes = cp.n_planes; jb.w = &w; jb.w_i8 = nullptr;
+// 3. miner: commitment over the ciphertext planes and the weight planes (the header takes the chain at launch)
+void mlwe_commit(routed_call & rc) {
+    weight_entry & we = *rc.we;
+    const auto & cp = we.cp;
+    const double t0 = now_ms();
+    const int64_t M = (rc.T + S->pad - 1) / S->pad * S->pad;
+    job & jb = rc.jb;
+    jb.m = M; jb.k = we.w.k; jb.n = we.w.n; jb.n_planes = cp.n_planes; jb.w = &we.w; jb.w_i8 = nullptr;
     jb.a.assign(cp.n_planes, std::vector<uint8_t>());
     for (int t = 0; t < cp.n_planes; ++t) {
-        jb.a[t].assign((size_t) (M * K), 0);
-        std::copy(ct.b[t].begin(), ct.b[t].end(), jb.a[t].begin());
+        jb.a[t].assign((size_t) (M * jb.k), 0);
+        std::copy(rc.ct.b[t].begin(), rc.ct.b[t].end(), jb.a[t].begin());
     }
     jb.commit_cached(we.w_reg_tree);
-    header h;
+    rc.h.eta = rc.call;
+    rc.h.root = jb.tree.root();
+    rc.ms.commit = now_ms() - t0;
+}
+
+// 4a. header on the current ticket chain, prepare all planes, and start the GPU batch (mine + GPU_WONLY denoise + lift).
+// With the GPU the last part of the batch is left in flight for mlwe_finish_mine.
+void mlwe_launch(routed_call & rc) {
+    weight_entry & we = *rc.we;
+    const auto & w = we.w;
+    const auto & cp = we.cp;
+    const int64_t K = w.k, N = w.n, T = rc.T, M = rc.jb.m;
+    job & jb = rc.jb;
+    header & h = rc.h;
     h.sigma = S->chain;
-    h.eta = call;
-    h.root = jb.tree.root();
-    ms.commit = now_ms() - t0;
-
-    // 4. prepare all planes + batched GPU mine, GPU_WONLY denoise, and GPU lift in one command buffer
     const uint64_t target = UINT64_MAX >> S->target_bits;
-    const bool do_settle = S->settle_every > 0 && call % (uint64_t) S->settle_every == 0;
-    const bool fused_denoise = S->denoise != denoise_path::rank && (S->denoise == denoise_path::rows || (T + 3) / 4 * 4 < R);
-    std::vector<std::vector<uint8_t>> yp(cp.n_planes);
-    mine_stats st_all;
-    int best_t = -1;
-    std::vector<plane_prep> pps;
-    std::vector<std::vector<uint8_t>> d_rows;
-
-    t0 = now_ms();
+    rc.do_settle = S->settle_every > 0 && rc.call % (uint64_t) S->settle_every == 0;
+    rc.fused_denoise = S->denoise != denoise_path::rank && (S->denoise == denoise_path::rows || (T + 3) / 4 * 4 < R);
+    rc.yp.assign((size_t) cp.n_planes, std::vector<uint8_t>());
+    double t0;
 #ifdef DPW_HAVE_GPU
-    const bool use_gpu_batch = S->g != nullptr && we.gw != nullptr;
-#else
-    const bool use_gpu_batch = false;
-#endif
-    lift_prep lp;
-    bool have_gpu_lift = false;
-    std::vector<int32_t> gpu_lift_acc;
-
-#ifdef DPW_HAVE_GPU
-    if (use_gpu_batch) {
-        if (do_settle) {
+    rc.use_gpu_batch = S->g != nullptr && we.gw != nullptr;
+    if (rc.use_gpu_batch) {
+        if (rc.do_settle) {
             t0 = now_ms();
-            lift_ciphertext_prepare(ct, cp.n_planes, w, we.wm.col_l1_max, lp);
-            ms.settle += now_ms() - t0;
+            lift_ciphertext_prepare(rc.ct, cp.n_planes, w, we.wm.col_l1_max, rc.lp);
+            rc.ms.settle += now_ms() - t0;
         }
-        gpu_batch_out bout;
         std::string err;
-        const bool do_split = gpu_async(S->g) && cp.n_planes >= 3;
-        if (do_split) {
-            // 2-half CPU/GPU overlap: prep planes [0, mid) -> launch GPU half 1 (+ lift) -> prep [mid, np) in parallel -> wait half 1 -> run half 2.
+        auto planes = [&](int t_beg, int t_end) {
+            std::vector<gpu_batch_plane> bp((size_t) (t_end - t_beg));
+            for (int t = t_beg; t < t_end; ++t) {
+                bp[(size_t) (t - t_beg)] = {t, rc.pps[(size_t) t].a1.data(), rc.pps[(size_t) t].pl.data(), rc.pps[(size_t) t].nz.fr.data(),
+                                            rc.fused_denoise ? rc.d_rows[(size_t) t].data() : nullptr};
+            }
+            return bp;
+        };
+        const bool async = gpu_async(S->g);
+        rc.split = async && cp.n_planes >= 3;
+        if (rc.split) {
+            // 2-half CPU/GPU overlap: prep planes [0, mid) -> launch GPU half 1 (+ lift) -> prep [mid, np) in parallel -> wait half 1 -> launch half 2.
             const int mid = cp.n_planes >= 5 ? 2 : 1;
             t0 = now_ms();
-            prepare_planes_range(jb, h, 0, mid, pps, fused_denoise ? &d_rows : nullptr, T);
-            ms.prep += now_ms() - t0;
-            std::vector<gpu_batch_plane> bp1((size_t) mid);
-            for (int t = 0; t < mid; ++t) {
-                bp1[(size_t) t] = {t, pps[(size_t) t].a1.data(), pps[(size_t) t].pl.data(), pps[(size_t) t].nz.fr.data(),
-                                   fused_denoise ? d_rows[(size_t) t].data() : nullptr};
-            }
+            prepare_planes_range(jb, h, 0, mid, rc.pps, rc.fused_denoise ? &rc.d_rows : nullptr, T);
+            rc.ms.prep += now_ms() - t0;
             t0 = now_ms();
-            const bool ok1 = gpu_mine_batch_begin(
-                S->g, we.gw, M, K, N, h, bp1, target, GPU_HASH, T,
-                do_settle ? lp.blimbs.data() : nullptr,
-                do_settle ? (int64_t) lp.n_limbs * T : 0, err);
-            ms.mine += now_ms() - t0;
+            const bool ok1 = gpu_mine_batch_begin(S->g, we.gw, M, K, N, h, planes(0, mid), target, GPU_HASH, T,
+                                                  rc.do_settle ? rc.lp.blimbs.data() : nullptr,
+                                                  rc.do_settle ? (int64_t) rc.lp.n_limbs * T : 0, err);
+            rc.ms.mine += now_ms() - t0;
             if (!ok1) {
-                GGML_ABORT("dark-pouw: GPU batch half-1 failed on %s (M=%lld): %s", wt->name, (long long) M, err.c_str());
+                GGML_ABORT("dark-pouw: GPU batch half-1 failed on %s (M=%lld): %s", rc.wt->name, (long long) M, err.c_str());
             }
             t0 = now_ms();
-            prepare_planes_range(jb, h, mid, cp.n_planes, pps, fused_denoise ? &d_rows : nullptr, T);
-            ms.prep += now_ms() - t0;
-            gpu_batch_out bout1, bout2;
+            prepare_planes_range(jb, h, mid, cp.n_planes, rc.pps, rc.fused_denoise ? &rc.d_rows : nullptr, T);
+            rc.ms.prep += now_ms() - t0;
             t0 = now_ms();
-            if (!gpu_mine_batch_end(S->g, bout1, err)) {
-                GGML_ABORT("dark-pouw: GPU batch half-1 end failed on %s: %s", wt->name, err.c_str());
+            if (!gpu_mine_batch_end(S->g, rc.bout, err)) {
+                GGML_ABORT("dark-pouw: GPU batch half-1 end failed on %s: %s", rc.wt->name, err.c_str());
             }
-            std::vector<gpu_batch_plane> bp2((size_t) (cp.n_planes - mid));
-            for (int t = mid; t < cp.n_planes; ++t) {
-                bp2[(size_t) (t - mid)] = {t, pps[(size_t) t].a1.data(), pps[(size_t) t].pl.data(), pps[(size_t) t].nz.fr.data(),
-                                           fused_denoise ? d_rows[(size_t) t].data() : nullptr};
+            if (!gpu_mine_batch_begin(S->g, we.gw, M, K, N, h, planes(mid, cp.n_planes), target, GPU_HASH, T, nullptr, 0, err)) {
+                GGML_ABORT("dark-pouw: GPU batch half-2 failed on %s: %s", rc.wt->name, err.c_str());
             }
-            if (!gpu_mine_batch(S->g, we.gw, M, K, N, h, bp2, target, GPU_HASH, T, nullptr, 0, bout2, err)) {
-                GGML_ABORT("dark-pouw: GPU batch half-2 failed on %s: %s", wt->name, err.c_str());
-            }
-            ms.mine += now_ms() - t0;
-            bout.gpu_ms = bout1.gpu_ms + bout2.gpu_ms;
-            bout.c_primes = std::move(bout1.c_primes);
-            bout.c_primes.insert(bout.c_primes.end(), std::make_move_iterator(bout2.c_primes.begin()), std::make_move_iterator(bout2.c_primes.end()));
-            bout.dw = std::move(bout1.dw);
-            bout.dw.insert(bout.dw.end(), std::make_move_iterator(bout2.dw.begin()), std::make_move_iterator(bout2.dw.end()));
-            bout.stats = std::move(bout1.stats);
-            bout.stats.insert(bout.stats.end(), bout2.stats.begin(), bout2.stats.end());
-            bout.per_tile = std::move(bout1.per_tile);
-            bout.per_tile.insert(bout.per_tile.end(), std::make_move_iterator(bout2.per_tile.begin()), std::make_move_iterator(bout2.per_tile.end()));
-            bout.lift_acc = std::move(bout1.lift_acc);
+            rc.ms.mine += now_ms() - t0;
+            rc.in_flight = true;
         } else {
             t0 = now_ms();
-            prepare_all_planes(jb, h, pps, fused_denoise ? &d_rows : nullptr, T);
-            ms.prep += now_ms() - t0;
-            std::vector<gpu_batch_plane> bplanes((size_t) cp.n_planes);
-            for (int t = 0; t < cp.n_planes; ++t) {
-                bplanes[(size_t) t] = {t, pps[(size_t) t].a1.data(), pps[(size_t) t].pl.data(), pps[(size_t) t].nz.fr.data(),
-                                       fused_denoise ? d_rows[(size_t) t].data() : nullptr};
-            }
+            prepare_all_planes(jb, h, rc.pps, rc.fused_denoise ? &rc.d_rows : nullptr, T);
+            rc.ms.prep += now_ms() - t0;
             t0 = now_ms();
-            const bool ok_batch = gpu_mine_batch(
-                S->g, we.gw, M, K, N, h, bplanes, target, GPU_HASH, T,
-                do_settle ? lp.blimbs.data() : nullptr,
-                do_settle ? (int64_t) lp.n_limbs * T : 0,
-                bout, err);
-            ms.mine += now_ms() - t0;
-            if (!ok_batch) {
-                GGML_ABORT("dark-pouw: GPU batch miner failed on %s (M=%lld): %s (DPW_GPU=0 runs the CPU miner)", wt->name, (long long) M, err.c_str());
+            const int8_t * limbs = rc.do_settle ? rc.lp.blimbs.data() : nullptr;
+            const int64_t lift_rows = rc.do_settle ? (int64_t) rc.lp.n_limbs * T : 0;
+            const bool ok = async ? gpu_mine_batch_begin(S->g, we.gw, M, K, N, h, planes(0, cp.n_planes), target, GPU_HASH, T, limbs, lift_rows, err)
+                                  : gpu_mine_batch(S->g, we.gw, M, K, N, h, planes(0, cp.n_planes), target, GPU_HASH, T, limbs, lift_rows, rc.bout, err);
+            rc.ms.mine += now_ms() - t0;
+            if (!ok) {
+                GGML_ABORT("dark-pouw: GPU batch miner failed on %s (M=%lld): %s (DPW_GPU=0 runs the CPU miner)", rc.wt->name, (long long) M, err.c_str());
+            }
+            rc.in_flight = async;
+        }
+        return;
+    }
+#endif
+    (void) K; (void) N; (void) M; (void) target;
+    t0 = now_ms();
+    prepare_all_planes(jb, h, rc.pps);
+    rc.ms.prep += now_ms() - t0;
+}
+
+// 4b. wait for the batch (or mine on the CPU), check the GPU against the CPU reference once per row count, and fold the
+// call's best ticket into the chain that the next call's header takes.
+void mlwe_finish_mine(routed_call & rc) {
+    weight_entry & we = *rc.we;
+    const auto & cp = we.cp;
+    const ggml_tensor * wt = rc.wt;
+    const int64_t M = rc.jb.m;
+    const uint64_t target = UINT64_MAX >> S->target_bits;
+    (void) M;
+    double t0;
+#ifdef DPW_HAVE_GPU
+    if (rc.use_gpu_batch) {
+        gpu_batch_out & bout = rc.bout;
+        if (rc.in_flight) {
+            std::string err;
+            gpu_batch_out tail;
+            t0 = now_ms();
+            if (!gpu_mine_batch_end(S->g, rc.split ? tail : bout, err)) {
+                GGML_ABORT("dark-pouw: GPU batch end failed on %s: %s", wt->name, err.c_str());
+            }
+            rc.ms.mine += now_ms() - t0;
+            rc.in_flight = false;
+            if (rc.split) {
+                bout.gpu_ms += tail.gpu_ms;
+                bout.c_primes.insert(bout.c_primes.end(), std::make_move_iterator(tail.c_primes.begin()), std::make_move_iterator(tail.c_primes.end()));
+                bout.dw.insert(bout.dw.end(), std::make_move_iterator(tail.dw.begin()), std::make_move_iterator(tail.dw.end()));
+                bout.stats.insert(bout.stats.end(), tail.stats.begin(), tail.stats.end());
+                bout.per_tile.insert(bout.per_tile.end(), std::make_move_iterator(tail.per_tile.begin()), std::make_move_iterator(tail.per_tile.end()));
             }
         }
         S->gpu_kernel_ms += bout.gpu_ms;
-        if (do_settle && !bout.lift_acc.empty()) {
-            have_gpu_lift = true;
-            gpu_lift_acc = std::move(bout.lift_acc);
+        rc.gpu_ms = bout.gpu_ms;
+        if (rc.do_settle && !bout.lift_acc.empty()) {
+            rc.have_gpu_lift = true;
+            rc.gpu_lift_acc = std::move(bout.lift_acc);
         }
         if (S->gpu_checked_m.insert(M).second) {
             std::vector<uint8_t> c_cpu;
             mine_stats st_cpu;
             std::vector<mine_stats> tiles_cpu;
-            mine_plane_cpu(jb, h, 0, pps[0], target, transcript::product_tile, true, T, c_cpu, st_cpu, &tiles_cpu);
+            mine_plane_cpu(rc.jb, rc.h, 0, rc.pps[0], target, transcript::product_tile, true, rc.T, c_cpu, st_cpu, &tiles_cpu);
             bool same = c_cpu == bout.c_primes[0] && tiles_cpu.size() == bout.per_tile[0].size();
             for (size_t q = 0; same && q < tiles_cpu.size(); ++q) {
                 const mine_stats & x = tiles_cpu[q];
@@ -488,15 +565,55 @@ void compute_mlwe(weight_entry & we, const ggml_tensor * wt, const std::vector<i
             fprintf(stderr, "dark-pouw: GPU batch miner matches the CPU reference at M=%lld (%s, plane 0)\n", (long long) M, wt->name);
         }
         for (int t = 0; t < cp.n_planes; ++t) {
-            const bool new_best = bout.stats[(size_t) t].best < st_all.best;
-            st_all.merge(bout.stats[(size_t) t]);
+            const bool new_best = bout.stats[(size_t) t].best < rc.st_all.best;
+            rc.st_all.merge(bout.stats[(size_t) t]);
             if (new_best) {
-                best_t = t;
-                S->best_where = std::string(wt->name) + " plane " + std::to_string(t) + " call " + std::to_string(call);
+                rc.best_t = t;
+                S->best_where = std::string(wt->name) + " plane " + std::to_string(t) + " call " + std::to_string(rc.call);
             }
         }
-        t0 = now_ms();
-        if (fused_denoise) {
+    } else
+#endif
+    {
+        rc.c_primes.assign((size_t) cp.n_planes, std::vector<uint8_t>());
+        for (int t = 0; t < cp.n_planes; ++t) {
+            mine_stats st;
+            t0 = now_ms();
+            mine_plane_cpu(rc.jb, rc.h, t, rc.pps[(size_t) t], target, transcript::product_tile, true, rc.T, rc.c_primes[(size_t) t], st);
+            rc.ms.mine += now_ms() - t0;
+            const bool new_best = st.best < rc.st_all.best;
+            rc.st_all.merge(st);
+            if (new_best) {
+                rc.best_t = t;
+                S->best_where = std::string(wt->name) + " plane " + std::to_string(t) + " call " + std::to_string(rc.call);
+            }
+        }
+    }
+    S->winners += rc.st_all.winners;
+    if (rc.st_all.best < S->best) S->best = rc.st_all.best;
+    {
+        ts hc(ds::TICKET);
+        hc.absorb(S->chain.data(), 32).absorb(rc.h.root.data(), 32).absorb_u64(rc.st_all.best);
+        S->chain = hc.digest_out();
+    }
+}
+
+// 4c-6. denoise, verify the winning tile proof and settle the ciphertext BEFORE decryption, then the custodians decrypt.
+void mlwe_settle_decrypt(routed_call & rc) {
+    weight_entry & we = *rc.we;
+    const auto & w = we.w;
+    const auto & cp = we.cp;
+    const ggml_tensor * wt = rc.wt;
+    const int64_t K = w.k, N = w.n, T = rc.T, M = rc.jb.m;
+    const job & jb = rc.jb;
+    const header & h = rc.h;
+    const uint64_t target = UINT64_MAX >> S->target_bits;
+    auto & yp = rc.yp;
+    double t0 = now_ms();
+#ifdef DPW_HAVE_GPU
+    if (rc.use_gpu_batch) {
+        const gpu_batch_out & bout = rc.bout;
+        if (rc.fused_denoise) {
             for (int t = 0; t < cp.n_planes; ++t) {
                 const uint32_t pr = PRIMES[t];
                 const auto & cpr = bout.c_primes[(size_t) t];
@@ -510,7 +627,7 @@ void compute_mlwe(weight_entry & we, const ggml_tensor * wt, const std::vector<i
             }
             if (S->gpu_wonly_checked_m.insert(M).second) {
                 std::vector<uint8_t> ref;
-                denoise_plane(jb, 0, pps[0], bout.c_primes[0], T, ref, denoise_path::rows);
+                denoise_plane(jb, 0, rc.pps[0], bout.c_primes[0], T, ref, denoise_path::rows);
                 if (ref != yp[0]) {
                     GGML_ABORT("dark-pouw: GPU batch denoise differs from CPU denoise on %s (M=%lld, plane 0)", wt->name, (long long) M);
                 }
@@ -518,74 +635,48 @@ void compute_mlwe(weight_entry & we, const ggml_tensor * wt, const std::vector<i
             }
         } else {
             for (int t = 0; t < cp.n_planes; ++t) {
-                denoise_plane(jb, t, pps[(size_t) t], bout.c_primes[(size_t) t], T, yp[(size_t) t], S->denoise);
+                denoise_plane(jb, t, rc.pps[(size_t) t], bout.c_primes[(size_t) t], T, yp[(size_t) t], S->denoise);
             }
         }
-        ms.denoise += now_ms() - t0;
     } else
 #endif
     {
-        t0 = now_ms();
-        prepare_all_planes(jb, h, pps);
-        ms.prep += now_ms() - t0;
-        std::vector<std::vector<uint8_t>> c_primes((size_t) cp.n_planes);
-        for (int t = 0; t < cp.n_planes; ++t) {
-            mine_stats st;
-            t0 = now_ms();
-            mine_plane_cpu(jb, h, t, pps[(size_t) t], target, transcript::product_tile, true, T, c_primes[(size_t) t], st);
-            ms.mine += now_ms() - t0;
-            const bool new_best = st.best < st_all.best;
-            st_all.merge(st);
-            if (new_best) {
-                best_t = t;
-                S->best_where = std::string(wt->name) + " plane " + std::to_string(t) + " call " + std::to_string(call);
-            }
-            if (!fused_denoise) {
-                t0 = now_ms();
-                denoise_plane(jb, t, pps[(size_t) t], c_primes[(size_t) t], T, yp[(size_t) t], S->denoise);
-                ms.denoise += now_ms() - t0;
+        if (rc.fused_denoise) {
+            denoise_planes_rows(jb, rc.pps, rc.c_primes, T, yp);
+        } else {
+            for (int t = 0; t < cp.n_planes; ++t) {
+                denoise_plane(jb, t, rc.pps[(size_t) t], rc.c_primes[(size_t) t], T, yp[(size_t) t], S->denoise);
             }
         }
-        if (fused_denoise) {
-            t0 = now_ms();
-            denoise_planes_rows(jb, pps, c_primes, T, yp);
-            ms.denoise += now_ms() - t0;
-        }
     }
-    S->winners += st_all.winners;
-    if (st_all.best < S->best) S->best = st_all.best;
-    {
-        ts hc(ds::TICKET);
-        hc.absorb(S->chain.data(), 32).absorb(h.root.data(), 32).absorb_u64(st_all.best);
-        S->chain = hc.digest_out();
-    }
+    rc.ms.denoise += now_ms() - t0;
 
     // 5. verify winning tile proof (registered root + full & off-diagonal 32x32 + Kronecker rank) and settle ciphertext BEFORE decryption
-    if (S->verify_tiles && best_t >= 0) {
+    if (S->verify_tiles && rc.best_t >= 0) {
         t0 = now_ms();
-        const tile_proof pf = prove_tile_prepared(jb, h, best_t, pps[(size_t) best_t], st_all);
+        const tile_proof pf = prove_tile_prepared(jb, h, rc.best_t, rc.pps[(size_t) rc.best_t], rc.st_all);
         const weight_opening wopen = open_weight_block(we.w_reg_tree, w, pf);
-        const uint64_t vtarget = st_all.winners > 0 ? target : (st_all.best < UINT64_MAX ? st_all.best + 1 : UINT64_MAX);
+        const uint64_t vtarget = rc.st_all.winners > 0 ? target : (rc.st_all.best < UINT64_MAX ? rc.st_all.best + 1 : UINT64_MAX);
         const bool ok = verify_tile_registered(h, M, K, N, cp.n_planes, pf, vtarget, we.w_reg, wopen);
         S->tile_verifies++;
         S->tile_fail += !ok;
         const double vms = now_ms() - t0;
         S->tile_verify_ms += vms;
-        ms.settle += vms;
+        rc.ms.settle += vms;
         if (!ok) {
             GGML_ABORT("dark-pouw: winning tile proof failed registered verification on %s (call %llu) before decryption",
-                       wt->name, (unsigned long long) call);
+                       wt->name, (unsigned long long) rc.call);
         }
     }
     settled_ct sct;
-    if (do_settle) {
+    if (rc.do_settle) {
         t0 = now_ms();
         std::vector<int32_t> z_wrap;
-        if (have_gpu_lift) {
-            lift_ciphertext_finish(lp, cp.n_planes, N, gpu_lift_acc.data(), yp, z_wrap);
+        if (rc.have_gpu_lift) {
+            lift_ciphertext_finish(rc.lp, cp.n_planes, N, rc.gpu_lift_acc.data(), yp, z_wrap);
             if (!S->gpu_lift_checked) {
                 std::vector<int32_t> z_cpu;
-                lift_ciphertext_quotient(ct, cp.n_planes, w, yp, z_cpu, we.wm.col_l1_max);
+                lift_ciphertext_quotient(rc.ct, cp.n_planes, w, yp, z_cpu, we.wm.col_l1_max);
                 if (z_cpu != z_wrap) {
                     GGML_ABORT("dark-pouw: GPU lift_ciphertext_quotient differs from CPU reference on %s", wt->name);
                 }
@@ -593,12 +684,12 @@ void compute_mlwe(weight_entry & we, const ggml_tensor * wt, const std::vector<i
                 fprintf(stderr, "dark-pouw: GPU lift_ciphertext_quotient matches CPU reference (%s)\n", wt->name);
             }
         } else {
-            lift_ciphertext_quotient(ct, cp.n_planes, w, yp, z_wrap, we.wm.col_l1_max);
+            lift_ciphertext_quotient(rc.ct, cp.n_planes, w, yp, z_wrap, we.wm.col_l1_max);
         }
         probe_products_fn gpu_probe;
         const probe_products_fn * probe_ptr = nullptr;
 #ifdef DPW_HAVE_GPU
-        if (use_gpu_batch) {
+        if (rc.use_gpu_batch) {
             gpu_probe = [&](int nprobe, const uint64_t * vp, const uint64_t * vm,
                             std::vector<uint64_t> & wv_p, std::vector<uint64_t> & wv_m) -> bool {
                 std::string perr;
@@ -623,40 +714,39 @@ void compute_mlwe(weight_entry & we, const ggml_tensor * wt, const std::vector<i
             probe_ptr = &gpu_probe;
         }
 #endif
-        const bool ok = settle_ciphertext_gemm(ct, cp.n_planes, w, yp, z_wrap.data(), h.root, sct, &we.wm, S->sec, probe_ptr);
+        const bool ok = settle_ciphertext_gemm(rc.ct, cp.n_planes, w, yp, z_wrap.data(), h.root, sct, &we.wm, S->sec, probe_ptr);
         S->settles++;
         S->settle_fail += !ok;
-        ms.settle += now_ms() - t0;
+        rc.ms.settle += now_ms() - t0;
         if (!ok) {
             GGML_ABORT("dark-pouw: public ciphertext settlement failed on %s (call %llu) before decryption",
-                       wt->name, (unsigned long long) call);
+                       wt->name, (unsigned long long) rc.call);
         }
     }
 
     // 6. custodians decrypt the active rows using offline mod-Q hints U_p = S_p W (after tile + ciphertext verification)
     cmlwe_dec_timing dt;
+    const cmlwe_key & key = we.key;
     if (S->combine_3pc) {
-        const digest dmask = draw("cmlwe/dec-mask", call);
-        std::vector<int64_t> * z_ptr = seal_only ? nullptr : &z;
-        const bool dec_ok = do_settle
-            ? cmlwe_decrypt_3pc_settled(key, ct, w, sct, dmask, sh, z_ptr, dt, hp)
-            : cmlwe_decrypt_3pc(key, ct, w, yp, dmask, sh, z_ptr, dt, nullptr, hp);
+        const digest dmask = draw("cmlwe/dec-mask", rc.call);
+        std::vector<int64_t> * z_ptr = rc.seal_only ? nullptr : &rc.z;
+        const bool dec_ok = rc.do_settle
+            ? cmlwe_decrypt_3pc_settled(key, rc.ct, w, sct, dmask, rc.sh, z_ptr, dt, rc.hp)
+            : cmlwe_decrypt_3pc(key, rc.ct, w, yp, dmask, rc.sh, z_ptr, dt, nullptr, rc.hp);
         if (!dec_ok) {
-            GGML_ABORT("dark-pouw: 3-party combine of %s (call %llu) failed or left the message window", wt->name, (unsigned long long) call);
+            GGML_ABORT("dark-pouw: 3-party combine of %s (call %llu) failed or left the message window", wt->name, (unsigned long long) rc.call);
         }
-
     } else {
-        if (do_settle) {
-            if (!cmlwe_decrypt_settled(key, ct, w, sct, z, dt, hp)) {
-                GGML_ABORT("dark-pouw: settled decrypt of %s (call %llu) refused mismatched token", wt->name, (unsigned long long) call);
+        if (rc.do_settle) {
+            if (!cmlwe_decrypt_settled(key, rc.ct, w, sct, rc.z, dt, rc.hp)) {
+                GGML_ABORT("dark-pouw: settled decrypt of %s (call %llu) refused mismatched token", wt->name, (unsigned long long) rc.call);
             }
         } else {
-            cmlwe_decrypt(key, ct, w, yp, z, dt, nullptr, hp);
+            cmlwe_decrypt(key, rc.ct, w, yp, rc.z, dt, nullptr, rc.hp);
         }
     }
-    ms.custodian = dt.custodian_ms;
-    ms.combine = dt.combine_ms;
-
+    rc.ms.custodian = dt.custodian_ms;
+    rc.ms.combine = dt.combine_ms;
 }
 
 void compute_lpn(weight_entry & we, const std::vector<int32_t> & xi, int64_t rows, uint64_t call, const char * name, phase_sum & ms,
@@ -710,25 +800,19 @@ void compute_lpn(weight_entry & we, const std::vector<int32_t> & xi, int64_t row
     S->chain = ts(ds::TICKET).absorb(h.sigma.data(), 32).absorb(h.root.data(), 32).absorb_u64(result.stats.best).digest_out();
 }
 
-void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, void *) {
-    std::lock_guard<std::mutex> lk(S->mu);
-    const double t_all = now_ms();
-    GGML_ASSERT(xt->type == GGML_TYPE_F32 && ggml_is_contiguous(xt) && ggml_is_contiguous(dst));
-    const double setup_before = S->setup_ms;
-    weight_entry & we = get_weight(wt);
-    const tern_weight & w = we.w;
+// 1. int8 rows with exact deterministic Cauchy-Schwarz norm guard (never silently wraps joint_round), then the MLWE
+// front (encryption and commitment) or the whole LPN call.
+void call_front(routed_call & rc) {
+    weight_entry & we = *rc.we;
     const cipher_params & cp = we.cp;
-    const int64_t K = w.k, N = w.n;
-    const int64_t T = ggml_nelements(xt) / K;
-    const float * x = (const float *) xt->data;
-    float * y = (float *) dst->data;
-    const uint64_t call = S->calls++;
-    phase_sum ms;
-
-    // 1. int8 rows with exact deterministic Cauchy-Schwarz norm guard (never silently wraps joint_round)
+    const int64_t K = we.w.k, T = rc.T;
+    const float * x = rc.x;
+    rc.call = S->calls++;
     double t0 = now_ms();
-    std::vector<int32_t> xi((size_t) (T * K));
-    std::vector<float> sx((size_t) T);
+    std::vector<int32_t> & xi = rc.xi;
+    std::vector<float> & sx = rc.sx;
+    xi.resize((size_t) (T * K));
+    sx.resize((size_t) T);
     for (int64_t t = 0; t < T; ++t) {
         float amax = 0.0f;
         for (int64_t q = 0; q < K; ++q) amax = std::max(amax, std::fabs(x[t * K + q]));
@@ -747,52 +831,39 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
             }
         }
     }
-    ms.quant = now_ms() - t0;
-
-    const bool seal_only = S->nonlin && S->combine_3pc && is_direct_nonlin_producer(wt->name);
-    std::vector<int64_t> z;
-    cmlwe_shares sh;
-    double setup_in_call = 0;
+    rc.ms.quant = now_ms() - t0;
+    rc.seal_only = S->nonlin && S->combine_3pc && is_direct_nonlin_producer(rc.wt->name);
     if (S->lpn) {
-        setup_in_call = S->setup_ms - setup_before;
-        compute_lpn(we,xi,T,call,wt->name,ms,seal_only,sh,z);
-    } else {
-        compute_mlwe(we,wt,xi,T,call,ms,setup_in_call,seal_only,sh,z);
+        compute_lpn(we, xi, T, rc.call, rc.wt->name, rc.ms, rc.seal_only, rc.sh, rc.z);
+        return;
     }
-    if (S->nonlin && S->combine_3pc) {
-        sealed_tensor_entry se_out;
-        se_out.producer = dst;
-        se_out.rows = T;
-        se_out.cols = N;
-        se_out.sh = std::move(sh);
-        se_out.sx = sx;
-        se_out.sw = w.row_scale;
-        se_out.frac_bits = 0;
-        // Data-independent public envelope from sx, w.row_scale, and cp.m_bias (never reads Z).
-        float max_sx = 0.0f, max_sw = 0.0f;
-        for (float v : sx) max_sx = std::max(max_sx, v);
-        for (float v : w.row_scale) max_sw = std::max(max_sw, v);
-        se_out.pub_abs_bound = std::clamp((double) max_sx * (double) max_sw * (double) (S->lpn ? we.lpn->bound() : cp.m_bias), 1.0, 256.0);
-        S->sealed_shares[dst->data] = std::move(se_out);
-    }
+    mlwe_encrypt(rc);
+    mlwe_commit(rc);
+}
 
-    if (seal_only) {
+// rescale to f32, 7. accuracy check, accounting
+void call_output(routed_call & rc) {
+    const tern_weight & w = rc.we->w;
+    const int64_t K = w.k, N = w.n, T = rc.T;
+    const float * x = rc.x;
+    float * y = rc.y;
+    if (rc.seal_only) {
         memset(y, 0, (size_t) T * (size_t) N * sizeof(float));
     } else {
         for (int64_t t = 0; t < T; ++t) {
             for (int64_t c = 0; c < N; ++c) {
-                y[t * N + c] = sx[t] * w.row_scale[c] * (float) z[t * N + c];
+                y[t * N + c] = rc.sx[t] * w.row_scale[c] * (float) rc.z[t * N + c];
             }
         }
     }
 
     // 7. accuracy against the f32 PTQ1_0 product on 64 sampled columns
-    if (!seal_only && S->check_every > 0 && call % (uint64_t) S->check_every == 0) {
-        t0 = now_ms();
+    if (!rc.seal_only && S->check_every > 0 && rc.call % (uint64_t) S->check_every == 0) {
+        const double t0 = now_ms();
         double num = 0, den = 0;
         int8_t tr[R];
         for (int s = 0; s < 64; ++s) {
-            const int64_t c = (int64_t) ((call * 7919 + (uint64_t) s * 104729) % (uint64_t) N);
+            const int64_t c = (int64_t) ((rc.call * 7919 + (uint64_t) s * 104729) % (uint64_t) N);
             for (int64_t t = 0; t < T; ++t) {
                 double ref = 0;
                 for (int64_t l = 0; l < K / R; ++l) {
@@ -811,20 +882,146 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
         S->checks++;
         S->check_err_sum += rel;
         S->check_err_max = std::max(S->check_err_max, rel);
-        ms.check = now_ms() - t0;
+        rc.ms.check = now_ms() - t0;
     }
-    ms.total = now_ms() - t_all - ms.check - setup_in_call;
+    // a grouped call's phases overlap its siblings', so its total is the sum of its own phases rather than a wall span
+    phase_sum & ms = rc.ms;
+    ms.total = rc.grouped ? ms.quant + ms.enc + ms.commit + ms.prep + ms.mine + ms.denoise + ms.settle + ms.custodian + ms.combine
+                          : now_ms() - rc.t_start - ms.check - rc.setup_in_call;
 
+    const cipher_params & cp = rc.we->cp;
     const double ops = 2.0 * (double) T * K * N;
-    for (bucket * b : {&S->by_t[T], &S->by_kind[kind_of(wt->name)]}) {
+    for (bucket * b : {&S->by_t[T], &S->by_kind[kind_of(rc.wt->name)]}) {
         b->bytes_to_miner += (S->lpn ? 12.0 : double(cp.n_planes)) * T * K;
         b->bytes_from_miner += (S->lpn ? 4.0 : double(cp.n_planes)) * T * N;
-        b->bytes_shares += S->combine_3pc && !seal_only ? 3.0 * T * N * 8 : 0.0;
+        b->bytes_shares += S->combine_3pc && !rc.seal_only ? 3.0 * T * N * 8 : 0.0;
         b->calls++;
         b->rows += T;
         b->planes += S->lpn ? 1 : cp.n_planes;
         b->useful_ops += ops;
         b->ms.add(ms);
+    }
+}
+
+// the call's output reaches its own node: the sibling's stashed rows, and the sealed shares keyed by the node
+void call_deliver(routed_call & rc, ggml_tensor * dst) {
+    const tern_weight & w = rc.we->w;
+    const int64_t T = rc.T, N = w.n;
+    if (rc.y != (float *) dst->data) {
+        memcpy(dst->data, rc.y, (size_t) T * (size_t) N * sizeof(float));
+    }
+    if (S->nonlin && S->combine_3pc) {
+        sealed_tensor_entry se_out;
+        se_out.producer = dst;
+        se_out.rows = T;
+        se_out.cols = N;
+        se_out.sh = std::move(rc.sh);
+        se_out.sx = rc.sx;
+        se_out.sw = w.row_scale;
+        se_out.frac_bits = 0;
+        // Data-independent public envelope from sx, w.row_scale, and cp.m_bias (never reads Z).
+        float max_sx = 0.0f, max_sw = 0.0f;
+        for (float v : rc.sx) max_sx = std::max(max_sx, v);
+        for (float v : w.row_scale) max_sw = std::max(max_sw, v);
+        se_out.pub_abs_bound = std::clamp((double) max_sx * (double) max_sw * (double) (S->lpn ? rc.we->lpn->bound() : rc.we->cp.m_bias), 1.0, 256.0);
+        S->sealed_shares[dst->data] = std::move(se_out);
+    }
+}
+
+// The calls of one group, in call order (a single call is a group of one).
+void run_group(std::vector<std::unique_ptr<routed_call>> & g) {
+    const size_t n = g.size();
+    call_front(*g[0]);
+    if (!S->lpn) {
+        mlwe_hints(*g[0]);
+        mlwe_launch(*g[0]);
+    }
+    for (size_t i = 0; i < n; ++i) {
+        routed_call & rc = *g[i];
+        if (i + 1 < n) {
+            call_front(*g[i + 1]); // while call i mines
+        }
+        if (!S->lpn) {
+            mlwe_finish_mine(rc); // call i's ticket enters the chain before call i + 1's header is made
+            if (i + 1 < n) {
+                mlwe_hints(*g[i + 1]); // the GPU hint precompute needs the batch slot, idle here
+                mlwe_launch(*g[i + 1]);
+            }
+            mlwe_settle_decrypt(rc); // while call i + 1 mines
+        }
+        call_output(rc);
+    }
+}
+
+void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, void *) {
+    std::lock_guard<std::mutex> lk(S->mu);
+    GGML_ASSERT(xt->type == GGML_TYPE_F32 && ggml_is_contiguous(xt) && ggml_is_contiguous(dst));
+    const int64_t T = ggml_nelements(xt) / wt->ne[0];
+    const size_t x_bytes = (size_t) ggml_nbytes(xt);
+
+    // a sibling an earlier node of this graph already computed
+    if (!g_sib.calls.empty()) {
+        std::unique_ptr<routed_call> rc = std::move(g_sib.calls.front());
+        g_sib.calls.pop_front();
+        if (rc->wt == wt && xt->data == g_sib.x_data) {
+            if (g_sib.x.size() != x_bytes || memcmp(g_sib.x.data(), xt->data, x_bytes) != 0) {
+                GGML_ABORT("dark-pouw: the input of %s changed after its sibling group was computed", wt->name);
+            }
+            call_deliver(*rc, dst);
+            return;
+        }
+        fprintf(stderr, "dark-pouw: dropping %zu precomputed sibling call(s): %s ran instead of %s\n", g_sib.calls.size() + 1,
+                wt->name, rc->wt->name);
+        g_sib.calls.clear();
+        S->overlap_dropped++;
+    }
+
+    std::vector<const ggml_tensor *> ws = {wt};
+    if (S->overlap && !S->lpn) {
+        for (int s = 2; s < GGML_MAX_SRC && dst->src[s]; ++s) {
+            const ggml_tensor * sw = dst->src[s];
+            if (sw->ne[0] != wt->ne[0] || std::find(ws.begin(), ws.end(), sw) != ws.end() || !want(sw, nullptr)) {
+                break;
+            }
+            ws.push_back(sw);
+        }
+    }
+    std::vector<std::unique_ptr<routed_call>> g;
+    for (size_t i = 0; i < ws.size(); ++i) {
+        auto rc = std::make_unique<routed_call>();
+        rc->t_start = now_ms();
+        const double setup_before = S->setup_ms;
+        rc->we = &get_weight(ws[i]);
+        rc->setup_in_call = S->lpn ? S->setup_ms - setup_before : 0.0;
+        rc->wt = ws[i];
+        rc->x = (const float *) xt->data;
+        rc->T = T;
+        rc->grouped = ws.size() > 1;
+        if (i == 0) {
+            rc->y = (float *) dst->data;
+        } else {
+            rc->y_stash.resize((size_t) T * (size_t) rc->we->w.n);
+            rc->y = rc->y_stash.data();
+        }
+        g.push_back(std::move(rc));
+    }
+    // two siblings must not share a key: the encryption of one would run before the other's decryption
+    for (size_t i = 1; i < g.size(); ++i) {
+        for (size_t j = 0; j < i; ++j) {
+            GGML_ASSERT(g[i]->we != g[j]->we);
+        }
+    }
+    run_group(g);
+    call_deliver(*g[0], dst);
+    if (g.size() > 1) {
+        S->overlap_groups++;
+        S->overlap_calls += g.size();
+        g_sib.x_data = xt->data;
+        g_sib.x.resize(x_bytes);
+        memcpy(g_sib.x.data(), xt->data, x_bytes);
+        for (size_t i = 1; i < g.size(); ++i) {
+            g_sib.calls.push_back(std::move(g[i]));
+        }
     }
 }
 
@@ -849,7 +1046,9 @@ void write_stats() {
        << ", \"threads\": " << n_threads() << ", \"pad\": " << S->pad << ", \"combine\": \"" << (S->combine_3pc ? "3pc" : "client") << "\""
        << ", \"denoise\": \"" << (S->denoise == denoise_path::rank ? "rank" : S->denoise == denoise_path::rows ? "rows" : "auto") << "\""
        << ", \"gpu_checked_vs_cpu\": " << (S->gpu_checked ? "true" : "false") << ", \"gpu_matches_cpu\": " << (S->gpu_checked ? (S->gpu_ok ? "true" : "false") : "null")
-       << ", \"gpu_checked_row_counts\": " << S->gpu_checked_m.size() << ", \"gpu_kernel_ms_total\": " << S->gpu_kernel_ms << ",\n  \"calls\": " << S->calls << ", \"rekeys\": " << S->rekeys << ", \"weights_prepared\": " << S->weights.size()
+       << ", \"gpu_checked_row_counts\": " << S->gpu_checked_m.size() << ", \"gpu_kernel_ms_total\": " << S->gpu_kernel_ms
+       << ", \"overlap\": " << (S->overlap ? "true" : "false") << ", \"overlap_groups\": " << S->overlap_groups
+       << ", \"overlap_calls\": " << S->overlap_calls << ", \"overlap_dropped\": " << S->overlap_dropped << ",\n  \"calls\": " << S->calls << ", \"rekeys\": " << S->rekeys << ", \"weights_prepared\": " << S->weights.size()
        << ", \"weight_setup_ms_total\": " << S->setup_ms << ", \"hints_cached_weights\": " << S->hints_cached
        << ", \"hints_mb\": " << (double) S->hints_bytes_used / (1024.0 * 1024.0)
        << ", \"per_weight_keys\": " << S->weights.size()
@@ -1222,6 +1421,7 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
         }
         if (S->lpn && S->nonlin && !S->combine_3pc) GGML_ABORT("sealed LPN outputs require DPW_COMBINE=3pc");
         S->use_gpu = env_int("DPW_GPU", 1) != 0;
+        S->overlap = env_int("DPW_OVERLAP", 1) != 0;
         if (const char * v = getenv("DPW_SEED")) {
             S->fixed_seed = true;
             S->seed = strtoull(v, nullptr, 0);

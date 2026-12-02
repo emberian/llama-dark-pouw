@@ -1126,6 +1126,10 @@ struct llm_graph_amax_src1 {
 void llama_nonlin_rewrite(ggml_cgraph * gf);
 bool llama_nonlin_hook_active();
 
+// List on each hooked matmul node the weights of the hooked matmuls after it that read the same input (dst->src[2..], see
+// llama_mul_mat_hook_i); no-op without a mul_mat hook.
+void llama_mul_mat_hook_group(ggml_cgraph * gf);
+
 struct llm_graph_context {
     const llm_arch arch;
 

@@ -1787,6 +1787,34 @@ static void llama_mul_mat_hook_op(ggml_tensor * dst, int ith, int nth, void * us
     }
 }
 
+// For each hooked matmul node, list in its src[2..] the weights of the hooked matmul nodes after it (in graph order) that
+// read the same input tensor with no hooked matmul on another input between them. The hook may compute those calls
+// while it computes the first node; their own nodes then run as usual and receive their results.
+void llama_mul_mat_hook_group(ggml_cgraph * gf) {
+    if (!g_mul_mat_hook.compute || !gf) {
+        return;
+    }
+    ggml_tensor * lead = nullptr;
+    int n_src = 0;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        ggml_tensor * node = ggml_graph_node(gf, i);
+        if (node->op != GGML_OP_CUSTOM) {
+            continue;
+        }
+        llama_custom_op_params_mirror p;
+        memcpy(&p, node->op_params, sizeof(p));
+        if (p.fun != llama_mul_mat_hook_op) {
+            continue;
+        }
+        if (lead && node->src[1] == lead->src[1] && n_src < GGML_MAX_SRC && node->src[0] != lead->src[0]) {
+            lead->src[n_src++] = node->src[0];
+        } else {
+            lead = node;
+            n_src = 2;
+        }
+    }
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur,

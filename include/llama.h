@@ -1692,6 +1692,9 @@ extern "C" {
 
     // Experimental: compute PTQ1_0 weight matmuls with a CPU callback instead of ggml_mul_mat.
     // want(w) is asked when a graph is built; compute() then fills dst (f32, [w->ne[1], x->ne[1], ...]) = w^T x.
+    // dst->src[2..] (NULL-terminated) lists the weights of the hooked matmuls later in the same graph that read the same x
+    // with no hooked matmul on another input between them; a hook may compute those products now, and must then fill
+    // their own dst with the same values when their nodes run.
     // llama_backend_init() installs a hook from the shared library named by LLAMA_MUL_MAT_HOOK_LIB, which must export
     // `const struct llama_mul_mat_hook_i * llama_mul_mat_hook_register(void)`.
     struct llama_mul_mat_hook_i {
