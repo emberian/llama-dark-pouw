@@ -19,7 +19,8 @@
 //                          instead of spawning DPW_NONLIN_BIN; each custodian is sent only its own share stream
 //   DPW_DENOISE=auto|rank|rows  denoise path (auto: n_out-row path below 128 active rows; rank: the E_R B' path always)
 //   DPW_OVERLAP=0|1        run the hooked matmuls that read one input (llama lists them on the first node) as one
-//                          pipeline: one call's CPU phases while its sibling mines on the GPU (default 1)
+//                          pipeline: one call's CPU phases while its sibling mines on the GPU, for both schemes
+//                          (default 1)
 //   DPW_COMBINE=3pc|client final combine: rotating-dealer joint rounding into custodian F_p61 shares (default), or
 //                          the client subtracts the three partials and rounds (single-party view of the phase)
 #include "dark-pouw.h"
@@ -276,13 +277,15 @@ bool is_direct_nonlin_producer(const char * name) {
     return k == "ffn_gate.weight" || k == "ffn_up.weight" || k == "ffn_gate_up.weight";
 }
 
-// One routed matmul, from quantization to the rescaled output. The MLWE path runs in stages so that a group of sibling
+// One routed matmul, from quantization to the rescaled output. Both schemes run in stages so that a group of sibling
 // calls can share the machine: llama lists in dst->src[2..] the weights of the later hooked matmuls of the graph that read
 // the same input with no other hooked matmul between them, and run_group() runs those calls as a pipeline on this one
-// thread. Call i + 1's quantization, encryption and commitment run while call i mines on the GPU; call i's denoise, tile
-// proof, settlement and custodian decryption run while call i + 1 mines. Call numbers, headers (each header still takes
-// the ticket chain after the call before it), mining, verification and every check run in the same order as one call
-// after another, under each weight's own key: the transcript and the outputs are the ones the calls make one by one.
+// thread. Call i + 1's quantization, encryption and commitment (MLWE) or quantization (LPN) run while call i mines on
+// the GPU; call i's denoise, tile proof, settlement and custodian decryption run while call i + 1 mines. The LPN mask
+// and operands use the same GPU slot as the solve, so a sibling's mask runs after the previous solve is waited for.
+// Call numbers, headers (each header still takes the ticket chain after the call before it), mining, verification and
+// every check run in the same order as one call after another, under each weight's own key: the transcript and the
+// outputs are the ones the calls make one by one.
 struct routed_call {
     weight_entry * we = nullptr;
     const ggml_tensor * wt = nullptr;
@@ -316,6 +319,12 @@ struct routed_call {
     std::vector<int32_t> gpu_lift_acc;
     double gpu_ms = 0;
     bool grouped = false;
+    // LPN stages: the masked batch and its job are made in the front, the solve is left in flight at launch
+    lpn_batch lbatch;
+    lpn_job ljob;
+    lpn_operands lop;
+    lpn_result lres;
+    bool lpn_flight = false;
 };
 
 // sibling calls a group's first node computed, in node order, with the input they read
@@ -754,59 +763,112 @@ void mlwe_settle_decrypt(routed_call & rc) {
     rc.ms.combine = dt.combine_ms;
 }
 
-void compute_lpn(weight_entry & we, const std::vector<int32_t> & xi, int64_t rows, uint64_t call, const char * name, phase_sum & ms,
-                 bool seal_only, cmlwe_shares & shares, std::vector<int64_t> & z) {
+// LPN 2: mask the int8 rows and commit them. The header takes the chain at launch; commit only fixes eta and the root.
+void lpn_front(routed_call & rc) {
+    weight_entry & we = *rc.we;
     double t0 = now_ms();
-    auto batch = we.lpn->mask(xi.data(), rows);
-    ms.enc = now_ms() - t0;
-    const int64_t m = (rows + S->pad - 1) / S->pad * S->pad;
-    if (!lpn_shape(m, we.w.k, we.w.n)) GGML_ABORT("dark-pouw: invalid padded LPN dimensions on %s", name);
-    lpn_job job{m, we.w.k, we.w.n, std::move(batch.masked), {}};
-    job.a.resize(m * job.k);
-    header h{S->chain, call, {}};
+    rc.lbatch = we.lpn->mask(rc.xi.data(), rc.T);
+    rc.ms.enc = now_ms() - t0;
+    const int64_t m = (rc.T + S->pad - 1) / S->pad * S->pad;
+    if (!lpn_shape(m, we.w.k, we.w.n)) GGML_ABORT("dark-pouw: invalid padded LPN dimensions on %s", rc.wt->name);
+    rc.ljob = lpn_job{m, we.w.k, we.w.n, std::move(rc.lbatch.masked), {}};
+    rc.ljob.a.resize(m * rc.ljob.k);
     t0 = now_ms();
-    job.commit(h, we.ptq1);
-    ms.commit = now_ms() - t0;
+    rc.ljob.commit(rc.h, we.ptq1);
+    rc.h.eta = rc.call;
+    rc.ms.commit = now_ms() - t0;
+}
+
+// LPN 3-4a: operands, then the solve on the GPU, left in flight when the driver can overlap it with the CPU.
+void lpn_launch(routed_call & rc) {
+    weight_entry & we = *rc.we;
+    rc.h.sigma = S->chain;
     gpu_ctx * g = nullptr;
     gpu_weight * gw = nullptr;
 #ifdef DPW_HAVE_GPU
     g = S->g;
     gw = we.gw;
 #endif
-    t0 = now_ms();
-    auto op = lpn_prepare(job, h, g);
-    ms.prep = now_ms() - t0;
+    const double t0 = now_ms();
+    rc.lop = lpn_prepare(rc.ljob, rc.h, g);
+    rc.ms.prep = now_ms() - t0;
+#ifdef DPW_HAVE_GPU
+    if (g && gw && gpu_async(g)) {
+        const uint32_t * el = rc.lop.el.size() >= (size_t) rc.T * R ? rc.lop.el.data() : nullptr;
+        const uint32_t * er = rc.lop.er.size() == (size_t) R * (size_t) rc.ljob.k ? rc.lop.er.data() : nullptr;
+        std::string err;
+        if (!gpu_lpn_solve_and_denoise_begin(g, gw, rc.ljob.m, rc.ljob.k, rc.ljob.n, rc.T, rc.h, rc.ljob.a.data(),
+                                             rc.lop.a1.data(), rc.lop.pl.data(), rc.lop.fr.data(), el, er,
+                                             UINT64_MAX >> S->target_bits, err)) {
+            GGML_ABORT("dark-pouw: GPU LPN solve failed on %s: %s (DPW_GPU=0 runs the CPU miner)", rc.wt->name, err.c_str());
+        }
+        rc.lpn_flight = true;
+    }
+#endif
+}
+
+// LPN 4b: wait for the in-flight solve (or run the whole solve now), then fold the call's ticket into the chain the next
+// call's header takes. The fold needs only sigma, root and the best ticket, so it runs before the settlement without
+// changing the value a serial run produces.
+void lpn_mine_end(routed_call & rc) {
+    weight_entry & we = *rc.we;
+    if (rc.lpn_flight) {
+        rc.lpn_flight = false;
+        std::string err;
+#ifdef DPW_HAVE_GPU
+        if (!gpu_lpn_solve_and_denoise_end(S->g, rc.lres.y, rc.lres.stats, rc.lres.kernel_ms, rc.lres.denoise_ms, err)) {
+            GGML_ABORT("dark-pouw: GPU LPN solve end failed on %s: %s", rc.wt->name, err.c_str());
+        }
+#endif
+        rc.lres.mine_ms = rc.lres.kernel_ms;
+        rc.ms.mine = rc.lres.kernel_ms;
+        rc.ms.denoise = rc.lres.denoise_ms;
+        S->gpu_kernel_ms += rc.lbatch.gpu_ms + rc.lres.kernel_ms;
+    } else {
+        gpu_ctx * g = nullptr;
+        gpu_weight * gw = nullptr;
+#ifdef DPW_HAVE_GPU
+        g = S->g;
+        gw = we.gw;
+#endif
+        rc.lres = lpn_solve(rc.ljob, rc.h, we.w, rc.lop, rc.T, UINT64_MAX >> S->target_bits, g, gw);
+        rc.ms.mine = rc.lres.mine_ms;
+        rc.ms.denoise = rc.lres.denoise_ms;
+        S->gpu_kernel_ms += rc.lbatch.gpu_ms + rc.lres.kernel_ms;
+    }
+    S->winners += rc.lres.stats.winners;
+    if (rc.lres.stats.best < S->best) {
+        S->best = rc.lres.stats.best;
+        S->best_where = std::string(rc.wt->name) + " call " + std::to_string(rc.call);
+    }
+    S->chain = ts(ds::TICKET).absorb(rc.h.sigma.data(), 32).absorb(rc.h.root.data(), 32).absorb_u64(rc.lres.stats.best).digest_out();
+}
+
+// LPN 5-6: verify the winning tile and settle the masked product into shares and rows.
+void lpn_settle(routed_call & rc) {
+    weight_entry & we = *rc.we;
     const uint64_t target = UINT64_MAX >> S->target_bits;
-    auto result = lpn_solve(job, h, we.w, op, rows, target, g, gw);
-    ms.mine = result.mine_ms;
-    ms.denoise = result.denoise_ms;
-    S->gpu_kernel_ms += batch.gpu_ms + result.kernel_ms;
-    t0 = now_ms();
+    double t0 = now_ms();
     if (S->verify_tiles) {
-        auto proof = lpn_open(job, h, we.w, we.w_reg_tree, result.stats);
+        auto proof = lpn_open(rc.ljob, rc.h, we.w, we.w_reg_tree, rc.lres.stats);
         ++S->tile_verifies;
-        if (!lpn_verify(h, m, we.ptq1, proof, result.stats.winners ? target : UINT64_MAX)) {
+        if (!lpn_verify(rc.h, rc.ljob.m, we.ptq1, proof, rc.lres.stats.winners ? target : UINT64_MAX)) {
             ++S->tile_fail;
-            GGML_ABORT("dark-pouw: LPN tile rejected on %s", name);
+            GGML_ABORT("dark-pouw: LPN tile rejected on %s", rc.wt->name);
         }
         S->tile_verify_ms += now_ms() - t0;
     }
     ++S->settles;
-    if (!we.lpn->settle(std::move(batch), result.y, S->nonlin ? &shares : nullptr, seal_only ? nullptr : &z)) {
+    if (!we.lpn->settle(std::move(rc.lbatch), rc.lres.y, S->nonlin ? &rc.sh : nullptr, rc.seal_only ? nullptr : &rc.z)) {
         ++S->settle_fail;
-        GGML_ABORT("dark-pouw: LPN product rejected on %s", name);
+        GGML_ABORT("dark-pouw: LPN product rejected on %s", rc.wt->name);
     }
-    ms.settle = now_ms() - t0;
-    S->winners += result.stats.winners;
-    if (result.stats.best < S->best) {
-        S->best = result.stats.best;
-        S->best_where = std::string(name) + " call " + std::to_string(call);
-    }
-    S->chain = ts(ds::TICKET).absorb(h.sigma.data(), 32).absorb(h.root.data(), 32).absorb_u64(result.stats.best).digest_out();
+    rc.ms.settle = now_ms() - t0;
 }
 
 // 1. int8 rows with exact deterministic Cauchy-Schwarz norm guard (never silently wraps joint_round), then the MLWE
-// front (encryption and commitment) or the whole LPN call.
+// front (encryption and commitment). The LPN mask cannot run here in a group: it uses the GPU slot the leader's solve
+// holds, so lpn_front runs after the previous solve is waited for.
 void call_front(routed_call & rc) {
     weight_entry & we = *rc.we;
     const cipher_params & cp = we.cp;
@@ -839,7 +901,6 @@ void call_front(routed_call & rc) {
     rc.ms.quant = now_ms() - t0;
     rc.seal_only = S->nonlin && S->combine_3pc && is_direct_nonlin_producer(rc.wt->name);
     if (S->lpn) {
-        compute_lpn(we, xi, T, rc.call, rc.wt->name, rc.ms, rc.seal_only, rc.sh, rc.z);
         return;
     }
     mlwe_encrypt(rc);
@@ -937,7 +998,10 @@ void call_deliver(routed_call & rc, ggml_tensor * dst) {
 void run_group(std::vector<std::unique_ptr<routed_call>> & g) {
     const size_t n = g.size();
     call_front(*g[0]);
-    if (!S->lpn) {
+    if (S->lpn) {
+        lpn_front(*g[0]);
+        lpn_launch(*g[0]);
+    } else {
         mlwe_hints(*g[0]);
         mlwe_launch(*g[0]);
     }
@@ -946,8 +1010,15 @@ void run_group(std::vector<std::unique_ptr<routed_call>> & g) {
         if (i + 1 < n) {
             call_front(*g[i + 1]); // while call i mines
         }
-        if (!S->lpn) {
-            mlwe_finish_mine(rc); // call i's ticket enters the chain before call i + 1's header is made
+        if (S->lpn) {
+            lpn_mine_end(rc); // call i's ticket enters the chain before call i + 1's header is made
+            if (i + 1 < n) {
+                lpn_front(*g[i + 1]); // the GPU mask needs the solve slot, free here
+                lpn_launch(*g[i + 1]);
+            }
+            lpn_settle(rc); // while call i + 1 solves
+        } else {
+            mlwe_finish_mine(rc);
             if (i + 1 < n) {
                 mlwe_hints(*g[i + 1]); // the GPU hint precompute needs the batch slot, idle here
                 mlwe_launch(*g[i + 1]);
@@ -982,7 +1053,7 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
     }
 
     std::vector<const ggml_tensor *> ws = {wt};
-    if (S->overlap && !S->lpn) {
+    if (S->overlap) {
         for (int s = 2; s < GGML_MAX_SRC && dst->src[s]; ++s) {
             const ggml_tensor * sw = dst->src[s];
             if (sw->ne[0] != wt->ne[0] || std::find(ws.begin(), ws.end(), sw) != ws.end() || !want(sw, nullptr)) {
@@ -1010,7 +1081,8 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
         }
         g.push_back(std::move(rc));
     }
-    // two siblings must not share a key: the encryption of one would run before the other's decryption
+    // two siblings must not share a weight: the MLWE encryption of one would run before the other's decryption, and a
+    // second LPN mask on the same weight would find the previous batch still pending
     for (size_t i = 1; i < g.size(); ++i) {
         for (size_t j = 0; j < i; ++j) {
             GGML_ASSERT(g[i]->we != g[j]->we);
@@ -1061,7 +1133,13 @@ void write_stats() {
        << ",\n  \"tile_verifies\": " << S->tile_verifies << ", \"tile_failures\": " << S->tile_fail << ", \"tile_verify_ms_total\": " << S->tile_verify_ms
        << ", \"settlements\": " << S->settles << ", \"settlement_failures\": " << S->settle_fail
        << ", \"checks\": " << S->checks << ", \"rel_err_mean\": " << (S->checks ? S->check_err_sum / S->checks : 0.0) << ", \"rel_err_max\": " << S->check_err_max
-       << ",\n  \"best_ticket\": " << S->best << ", \"best_at\": \"" << S->best_where << "\", \"winners\": " << S->winners << ",\n  \"by_tokens\": {";
+       << ",\n  \"best_ticket\": " << S->best << ", \"best_at\": \"" << S->best_where << "\", \"winners\": " << S->winners << ",\n  \"ticket_chain\": \"";
+    {
+        char hex[65];
+        for (int i = 0; i < 32; ++i) snprintf(hex + 2 * i, 3, "%02x", S->chain[i]);
+        js << hex;
+    }
+    js << "\",\n  \"by_tokens\": {";
     bool first = true;
     for (const auto & kv : S->by_t) {
         const bucket & b = kv.second;

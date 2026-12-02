@@ -181,6 +181,23 @@ static int test_lpn(bool require_gpu) {
         if (g) {
             const auto clipped = lpn_solve(job, h, w, op, m - 3, UINT64_MAX / 4, g, gw);
             check(clipped.y == cpu && clipped.stats.best == st.best, "denoises_clipped_gpu_output_bit_exactly");
+            if (gpu_async(g)) {
+                // leave the same solve in flight, run on the host while the queue drains, then collect it
+                const uint32_t * el = op.el.size() >= (size_t) (m - 3) * R ? op.el.data() : nullptr;
+                const uint32_t * er = op.er.size() == (size_t) R * (size_t) k ? op.er.data() : nullptr;
+                bool begun = gpu_lpn_solve_and_denoise_begin(g, gw, m, k, n, m - 3, h, job.a.data(), op.a1.data(), op.pl.data(),
+                                                             op.fr.data(), el, er, UINT64_MAX / 4, err);
+                uint64_t host_hash = 14695981039346656037ull;
+                for (size_t i = 0; i < job.a.size(); ++i) host_hash = (host_hash ^ job.a[i]) * 1099511628211ull;
+                lpn_result async;
+                bool ended = begun && gpu_lpn_solve_and_denoise_end(g, async.y, async.stats, async.kernel_ms, async.denoise_ms, err);
+                check(begun && ended && async.y == clipped.y && async.stats.best == clipped.stats.best &&
+                          async.stats.winners == clipped.stats.winners && async.stats.subtiles == clipped.stats.subtiles &&
+                          async.kernel_ms > 0.0,
+                      "async_solve_and_denoise_matches_sync_bit_exact");
+                if (!begun || !ended) fprintf(stderr, "%s\n", err.c_str());
+                (void) host_hash;
+            }
         }
 #endif
         bool exact = true;

@@ -398,6 +398,18 @@ bool gpu_mine_batch_end(gpu_ctx *, gpu_batch_out &, std::string & err) {
     return false;
 }
 
+bool gpu_lpn_solve_and_denoise_begin(gpu_ctx *, gpu_weight *, int64_t, int64_t, int64_t, int64_t, const header &,
+                                     const uint32_t *, const uint32_t *, const uint32_t *, const uint32_t *,
+                                     const uint32_t *, const uint32_t *, uint64_t, std::string & err) {
+    err = "the Metal driver is synchronous (gpu_async is false)";
+    return false;
+}
+
+bool gpu_lpn_solve_and_denoise_end(gpu_ctx *, std::vector<uint32_t> &, mine_stats &, double &, double &, std::string & err) {
+    err = "the Metal driver is synchronous (gpu_async is false)";
+    return false;
+}
+
 bool gpu_mine_batch(gpu_ctx * ctx, gpu_weight * gw, int64_t m, int64_t k, int64_t n, const header & h,
                     const std::vector<gpu_batch_plane> & planes, uint64_t target, int flags, int64_t n_out,
                     const int8_t * lift_limbs, int64_t lift_rows, gpu_batch_out & out, std::string & err) {

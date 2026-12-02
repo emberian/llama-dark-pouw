@@ -233,6 +233,13 @@ struct gpu_ctx {
     VkCommandBuffer l_cb = VK_NULL_HANDLE;
     VkFence l_fence = VK_NULL_HANDLE;
     VkQueryPool l_qpool = VK_NULL_HANDLE;
+    // one asynchronous LPN solve batch: per-chunk command buffers submitted without a fence (the queue runs them in
+    // order), la_qpool holds the mine and denoise spans, l_fence signals when the last submission retires
+    bool l_pend = false;
+    std::vector<VkCommandBuffer> l_pend_cbs;
+    VkQueryPool la_qpool = VK_NULL_HANDLE;
+    int64_t l_pend_wg_mt = 0, l_pend_wg_nt = 0, l_pend_tm = 0;
+    size_t l_pend_y_off = 0, l_pend_y_bytes = 0, l_pend_best_off = 0;
     buf l_up, l_down, l_dev_in, l_dev_out, l_dev_aux;
     buf dummy;
     std::string desc;
@@ -305,7 +312,7 @@ bool submit(gpu_ctx * c, VkCommandBuffer cb, VkFence f, std::string & err) {
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cb;
-    vkResetFences(c->dev, 1, &f);
+    if (f != VK_NULL_HANDLE) vkResetFences(c->dev, 1, &f);
     VkResult r = vkQueueSubmit(c->queue, 1, &si, f);
     if (r != VK_SUCCESS) { err = vkerr("vkQueueSubmit", r); return false; }
     return true;
@@ -744,6 +751,8 @@ gpu_ctx * gpu_init(std::string & err) {
     vkAllocateCommandBuffers(c->dev, &cbi, &c->l_cb);
     vkCreateFence(c->dev, &fci, nullptr, &c->l_fence);
     vkCreateQueryPool(c->dev, &qpi, nullptr, &c->l_qpool);
+    qpi.queryCount = 4; // [0,1] mine span, [2,3] denoise span of one asynchronous LPN solve
+    vkCreateQueryPool(c->dev, &qpi, nullptr, &c->la_qpool);
     if (!buf_ensure(c, c->dummy, 256, false, err)) return fail(err);
 
     c->desc = std::string(props.deviceName) + ", Vulkan " + std::to_string(VK_API_VERSION_MAJOR(props.apiVersion)) + "." +
@@ -767,6 +776,7 @@ void gpu_free(gpu_ctx * c) {
             buf_free(c, *b);
         }
         if (c->l_qpool) vkDestroyQueryPool(c->dev, c->l_qpool, nullptr);
+        if (c->la_qpool) vkDestroyQueryPool(c->dev, c->la_qpool, nullptr);
         if (c->l_fence) vkDestroyFence(c->dev, c->l_fence, nullptr);
         if (c->b_qpool) vkDestroyQueryPool(c->dev, c->b_qpool, nullptr);
         if (c->b_fence) vkDestroyFence(c->dev, c->b_fence, nullptr);
@@ -1084,6 +1094,69 @@ static bool dispatch_lpn_chunked(
                                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
                 gpu_ms_accum += (double) (tsv[1] - tsv[0]) * c->ts_period_ns * 1e-6;
             }
+        }
+    }
+    return true;
+}
+
+// One command buffer per TDR-sized chunk, submitted without a fence: the queue runs submissions in order, so the
+// chunks of an asynchronous LPN solve serialize without the host waiting between them. ts_idx >= 0 writes a span
+// timestamp into la_qpool at the top of the first chunk (0 starts the mine span; 1 ends it and starts the denoise).
+static bool record_lpn_chunks(gpu_ctx * c, VkPipeline pipe, VkDescriptorSet dset,
+                              int64_t m, int64_t k, int64_t n, int64_t n_out, uint32_t flags, uint64_t target, int tm, int tn,
+                              VkBuffer up_src, VkBuffer up_dst, VkDeviceSize up_bytes, int ts_idx,
+                              std::vector<VkCommandBuffer> & cbs, std::string & err) {
+    const int64_t kt = k / R;
+    const int64_t wg_mt = (m + tm - 1) / tm;
+    const int64_t wg_nt = n / tn;
+    const bool w_only = (flags & F_WONLY) != 0u;
+    const int64_t mac_budget = w_only ? 18000000000LL : 6000000000LL;
+    const int64_t tile_macs = std::max<int64_t>(1, (int64_t) tm * tn * k);
+    const int64_t max_tiles = std::max<int64_t>(1, (mac_budget + tile_macs - 1) / tile_macs);
+    const int64_t step_y = wg_nt <= max_tiles ? std::max<int64_t>(1, max_tiles / wg_nt) : 1;
+    const int64_t step_x = wg_nt <= max_tiles ? wg_nt : max_tiles;
+
+    bool did_upload = (up_bytes == 0);
+    for (int64_t gy0 = 0; gy0 < wg_mt; gy0 += step_y) {
+        const int64_t ny = std::min(step_y, wg_mt - gy0);
+        for (int64_t gx0 = 0; gx0 < wg_nt; gx0 += step_x) {
+            const int64_t nx = std::min(step_x, wg_nt - gx0);
+            const uint32_t push[12] = {
+                (uint32_t) m, (uint32_t) k, (uint32_t) n, (uint32_t) n_out,
+                M31, 0u, flags, (uint32_t) kt,
+                (uint32_t) target, (uint32_t) (target >> 32),
+                (uint32_t) gx0, (uint32_t) gy0
+            };
+            VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            ai.commandPool = c->cpool;
+            ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            ai.commandBufferCount = 1;
+            VkCommandBuffer cb;
+            if (vkAllocateCommandBuffers(c->dev, &ai, &cb) != VK_SUCCESS) {
+                err = "vkAllocateCommandBuffers LPN chunk failed";
+                return false;
+            }
+            cbs.push_back(cb);
+            begin_cb(cb);
+            if (!did_upload) {
+                VkBufferCopy cp_in{0, 0, up_bytes};
+                vkCmdCopyBuffer(cb, up_src, up_dst, 1, &cp_in);
+                barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+                did_upload = true;
+            }
+            if (ts_idx >= 0) {
+                if (ts_idx == 0) vkCmdResetQueryPool(cb, c->la_qpool, 0, 4);
+                vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->la_qpool, ts_idx);
+                if (ts_idx == 1) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->la_qpool, 2); // denoise span start
+                ts_idx = -1;
+            }
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->playout, 0, 1, &dset, 0, nullptr);
+            vkCmdPushConstants(cb, c->playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES, push);
+            vkCmdDispatch(cb, (uint32_t) nx, (uint32_t) ny, 1);
+            vkEndCommandBuffer(cb);
+            if (!submit(c, cb, VK_NULL_HANDLE, err)) return false;
         }
     }
     return true;
@@ -2008,12 +2081,11 @@ bool gpu_lpn_prepare_slabs(gpu_ctx * c, int64_t m, int64_t k,
     return true;
 }
 
-bool gpu_lpn_solve_and_denoise(gpu_ctx * c, gpu_weight * gw, int64_t m, int64_t k, int64_t n, int64_t rows,
-                               const header & h, const uint32_t * a, const uint32_t * a1, const uint32_t * pl,
-                               const uint32_t * fr, const uint32_t * el, const uint32_t * er,
-                               uint64_t target, std::vector<uint32_t> & y, mine_stats & st,
-                               double & mine_gpu_ms, double & denoise_gpu_ms, std::string & err) {
-    if (!c || !gw || !lpn_shape(m, k, n) || rows <= 0 || rows > m || !a || !a1 || !pl || !fr) {
+bool gpu_lpn_solve_and_denoise_begin(gpu_ctx * c, gpu_weight * gw, int64_t m, int64_t k, int64_t n, int64_t rows,
+                                     const header & h, const uint32_t * a, const uint32_t * a1, const uint32_t * pl,
+                                     const uint32_t * fr, const uint32_t * el, const uint32_t * er,
+                                     uint64_t target, std::string & err) {
+    if (!c || c->l_pend || !gw || !lpn_shape(m, k, n) || rows <= 0 || rows > m || !a || !a1 || !pl || !fr) {
         err = "bad Vulkan LPN solve_and_denoise args";
         return false;
     }
@@ -2144,28 +2216,31 @@ bool gpu_lpn_solve_and_denoise(gpu_ctx * c, gpu_weight * gw, int64_t m, int64_t 
     for (size_t i = 0; i < wrs.size(); ++i) wrs[i].pBufferInfo = &dbis[i];
     vkUpdateDescriptorSets(c->dev, (uint32_t) wrs.size(), wrs.data(), 0, nullptr);
 
-    // Phase 1: upload + chunked mine
-    mine_gpu_ms = 0;
-    if (!dispatch_lpn_chunked(c, c->lpn_pipe[var_mine], c->l_mine_dset[0], c->l_cb, c->l_fence, c->l_qpool,
-                              m, k, n, rows, (uint32_t) (GPU_HASH | (gw->has_q ? F_Q : 0)), target,
-                              tm_mine, LPN_TN, c->l_up.b, c->l_dev_in.b, (VkDeviceSize) in_off, mine_gpu_ms, err)) {
+    // Phase 1: upload + chunked mine, then phase 2a (GPU_WONLY, E_R * W or D * W -> o_u), both submitted without a
+    // fence; the queue runs the submissions in order. la_qpool [0,1] brackets the mine phase.
+    if (!record_lpn_chunks(c, c->lpn_pipe[var_mine], c->l_mine_dset[0],
+                           m, k, n, rows, (uint32_t) (GPU_HASH | (gw->has_q ? F_Q : 0)), target, tm_mine, LPN_TN,
+                           c->l_up.b, c->l_dev_in.b, (VkDeviceSize) in_off, 0, c->l_pend_cbs, err)) {
         return false;
     }
-
-    // Phase 2: GPU-resident exact denoise on device-local d_c + readback of Y and best
-    denoise_gpu_ms = 0;
-    // 2a. GPU_WONLY (E_R * W or D * W) -> o_u (chunked for TDR safety)
-    if (!dispatch_lpn_chunked(c, c->lpn_pipe[var_den], c->l_mine_dset[1], c->l_cb, c->l_fence, c->l_qpool,
-                              md, k, n, use_rank ? R : rows, (uint32_t) (F_WONLY | (gw->has_q ? F_Q : 0)), 0u,
-                              tm_den, LPN_TN, VK_NULL_HANDLE, VK_NULL_HANDLE, 0, denoise_gpu_ms, err)) {
+    if (!record_lpn_chunks(c, c->lpn_pipe[var_den], c->l_mine_dset[1],
+                           md, k, n, use_rank ? R : rows, (uint32_t) (F_WONLY | (gw->has_q ? F_Q : 0)), 0u, tm_den, LPN_TN,
+                           VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 1, c->l_pend_cbs, err)) {
         return false;
     }
-    // 2b. sum_slabs, c -= S_p * F_R, c -= E_L * U (or DW), readback
+    // 2b. sum_slabs, c -= S_p * F_R, c -= E_L * U (or DW), readback; the fence on this last submission retires the batch
     {
-        VkCommandBuffer cb = c->l_cb;
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = c->cpool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        VkCommandBuffer cb;
+        if (vkAllocateCommandBuffers(c->dev, &ai, &cb) != VK_SUCCESS) {
+            err = "vkAllocateCommandBuffers LPN denoise failed";
+            return false;
+        }
+        c->l_pend_cbs.push_back(cb);
         begin_cb(cb);
-        vkCmdResetQueryPool(cb, c->l_qpool, 0, 2);
-        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->l_qpool, 0);
         // sum_slabs
         {
             const uint32_t p[4] = {(uint32_t) (rows * R), (uint32_t) k, (uint32_t) kt, 0u};
@@ -2201,24 +2276,58 @@ bool gpu_lpn_solve_and_denoise(gpu_ctx * c, gpu_weight * gw, int64_t m, int64_t 
             vkCmdPushConstants(cb, c->pl_lpn_dops, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES_16, p);
             vkCmdDispatch(cb, (count + 255u) / 256u, 1, 1);
         }
-        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c->l_qpool, 1);
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c->la_qpool, 3);
         barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         VkBufferCopy cp_out{0, 0, (VkDeviceSize) out_off};
         vkCmdCopyBuffer(cb, c->l_dev_out.b, c->l_down.b, 1, &cp_out);
         barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
         vkEndCommandBuffer(cb);
-        if (!submit(c, cb, c->l_fence, err) || !wait_fence(c, c->l_fence, err)) return false;
-        uint64_t tsv[2] = {0, 0};
-        if (vkGetQueryPoolResults(c->dev, c->l_qpool, 0, 2, sizeof(tsv), tsv, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
-            denoise_gpu_ms += (double) (tsv[1] - tsv[0]) * c->ts_period_ns * 1e-6;
-        }
+        if (!submit(c, cb, c->l_fence, err)) return false;
     }
 
-    const uint8_t * down = (const uint8_t *) c->l_down.map;
-    y.resize((size_t) rows * (size_t) n);
-    memcpy(y.data(), down + o_c, b_c);
-    reduce_lpn_best((const uint32_t *) (down + o_best), wg_mt, wg_nt, tm_mine, LPN_TN, st);
+    c->l_pend = true;
+    c->l_pend_wg_mt = wg_mt;
+    c->l_pend_wg_nt = wg_nt;
+    c->l_pend_tm = tm_mine;
+    c->l_pend_y_off = o_c;
+    c->l_pend_y_bytes = b_c;
+    c->l_pend_best_off = o_best;
     return true;
+}
+
+bool gpu_lpn_solve_and_denoise_end(gpu_ctx * c, std::vector<uint32_t> & y, mine_stats & st,
+                                   double & mine_gpu_ms, double & denoise_gpu_ms, std::string & err) {
+    if (!c || !c->l_pend) {
+        err = "no Vulkan LPN solve in flight";
+        return false;
+    }
+    c->l_pend = false;
+    if (!wait_fence(c, c->l_fence, err)) return false;
+    if (!c->l_pend_cbs.empty()) {
+        vkFreeCommandBuffers(c->dev, c->cpool, (uint32_t) c->l_pend_cbs.size(), c->l_pend_cbs.data());
+        c->l_pend_cbs.clear();
+    }
+    mine_gpu_ms = denoise_gpu_ms = 0;
+    uint64_t tsv[4] = {0, 0, 0, 0};
+    if (vkGetQueryPoolResults(c->dev, c->la_qpool, 0, 4, sizeof(tsv), tsv, sizeof(uint64_t),
+                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+        mine_gpu_ms = (double) (tsv[1] - tsv[0]) * c->ts_period_ns * 1e-6;
+        denoise_gpu_ms = (double) (tsv[3] - tsv[2]) * c->ts_period_ns * 1e-6;
+    }
+    const uint8_t * down = (const uint8_t *) c->l_down.map;
+    y.resize(c->l_pend_y_bytes / sizeof(uint32_t));
+    memcpy(y.data(), down + c->l_pend_y_off, c->l_pend_y_bytes);
+    reduce_lpn_best((const uint32_t *) (down + c->l_pend_best_off), c->l_pend_wg_mt, c->l_pend_wg_nt, c->l_pend_tm, LPN_TN, st);
+    return true;
+}
+
+bool gpu_lpn_solve_and_denoise(gpu_ctx * c, gpu_weight * gw, int64_t m, int64_t k, int64_t n, int64_t rows,
+                               const header & h, const uint32_t * a, const uint32_t * a1, const uint32_t * pl,
+                               const uint32_t * fr, const uint32_t * el, const uint32_t * er,
+                               uint64_t target, std::vector<uint32_t> & y, mine_stats & st,
+                               double & mine_gpu_ms, double & denoise_gpu_ms, std::string & err) {
+    return gpu_lpn_solve_and_denoise_begin(c, gw, m, k, n, rows, h, a, a1, pl, fr, el, er, target, err) &&
+           gpu_lpn_solve_and_denoise_end(c, y, st, mine_gpu_ms, denoise_gpu_ms, err);
 }
 
 } // namespace dpw

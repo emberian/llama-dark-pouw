@@ -145,6 +145,17 @@ bool gpu_lpn_solve_and_denoise(gpu_ctx * ctx, gpu_weight * gw, int64_t m, int64_
                                uint64_t target, std::vector<uint32_t> & y, mine_stats & st,
                                double & mine_gpu_ms, double & denoise_gpu_ms, std::string & err);
 
+// Asynchronous form (gpu_async true): begin uploads and submits the chunked mine, the denoise GEMM and the readback,
+// and returns with the batch in flight; end waits, reads Y and the best-ticket statistics back, and reports the GPU
+// spans of the mine and the denoise. The job, operands and header buffers must stay alive until end. Synchronous
+// drivers (gpu_async false) refuse both and the caller runs gpu_lpn_solve_and_denoise instead.
+bool gpu_lpn_solve_and_denoise_begin(gpu_ctx * ctx, gpu_weight * gw, int64_t m, int64_t k, int64_t n, int64_t rows,
+                                     const header & h, const uint32_t * a, const uint32_t * a1, const uint32_t * pl,
+                                     const uint32_t * fr, const uint32_t * el, const uint32_t * er,
+                                     uint64_t target, std::string & err);
+bool gpu_lpn_solve_and_denoise_end(gpu_ctx * ctx, std::vector<uint32_t> & y, mine_stats & st,
+                                   double & mine_gpu_ms, double & denoise_gpu_ms, std::string & err);
+
 // General GPU exact M31 matrix product: C[M x N] = A[M x K] * B[K x N] (mod M31).
 bool gpu_m31_gemm(gpu_ctx * ctx, int64_t m, int64_t k, int64_t n,
                   const uint32_t * a, const uint32_t * b, std::vector<uint32_t> & c,
