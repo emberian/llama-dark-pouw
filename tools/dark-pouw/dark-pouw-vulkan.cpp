@@ -560,7 +560,11 @@ gpu_ctx * gpu_init(std::string & err) {
     if (has_vk13) f2.pNext = &f13;
     vkGetPhysicalDeviceFeatures2(c->phys, &f2);
     if (!f2.features.shaderInt64) return fail(std::string(props.deviceName) + ": shaderInt64 not supported");
+#ifdef DPW_NO_DOT4_SPV
+    c->dot4 = false; // built with a glslc lacking GL_EXT_integer_dot_product: the dot4 slots hold the scalar SPIR-V
+#else
     c->dot4 = has_vk13 && f13.shaderIntegerDotProduct && getenv("DPW_VK_SCALAR") == nullptr;
+#endif
 
     uint32_t qi_u = 0;
     if (!vk_has_compute_ts(c->phys, &qi_u)) return fail("no compute queue with timestamps");
