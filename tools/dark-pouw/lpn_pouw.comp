@@ -11,18 +11,14 @@
 // decoded directly from packed PTQ1_0 blocks (28 B per 128 trits, as in dpw_mine.comp).
 //
 // Arithmetic (exact, zero overflow, zero saturation):
-//   - Half 1 (A'_l W_l): each 31-bit A' entry in [0, M31) is decomposed into 5 unsigned u7 limbs (0..127),
-//     each fitting in signed int8 without sign loss, multiplied against signed trits in {-1, 0, 1} via
-//     5 signed dotPacked4x8AccSatEXT(int(u7), int(trit_i8), acc) ops per 4 depths. Over 128 depths:
-//     |w_lo| = |s0 + 2^7 s1 + 2^14 s2| <= 16256 * (1 + 128 + 16384) < 2^29 < 2^31,
-//     |w_hi| = |s3 + 2^7 s4|           <= 16256 + 114688 < 2^17 < 2^31;
-//     then (w_lo + (w_hi << 21)) * q is reduced mod M31 via exact Mersenne folding (u & M31) + (u >> 31).
-//   - Half 2 (P_l F_{R,j}): both unsigned 31-bit operands are decomposed into 4 unsigned u8 limbs (0..255)
-//     and multiplied via 16 unsigned dotPacked4x8AccSatEXT(uint, uint, uint) ops grouped into 7 diagonals
-//     with exact Mersenne shifts {0, 8, 16, 24, 1, 9, 17} (since 2^31 == 1 mod M31).
+//   - Half 1 (A'_l W_l): 5 unsigned u7 limbs x signed trits via dotPacked4x8AccSatEXT, scaled by int8 q,
+//     reduced mod M31 into 32-bit m_acc.
+//   - Half 2 (P_l F_{R,j}): 4x4 unsigned u8 limbs grouped into 7 diagonals with pure 32-bit Mersenne
+//     shifts {0, 8, 16, 24, 1, 9, 17} folded directly into 32-bit m_acc (<= 0x80000000u invariant).
 //
-// Row-tile variants: TM in {16, 32, 64, 128}. TM <= 64 runs NT = 256 (RPT = TM/16 <= 4); TM = 128 runs
-// NT = 512 (RPT = 4) and hashes in two 64-row halves so every variant stays <= 32 KiB LDS and <= 32 outputs/thread.
+// Row-tile variants: TM in {16, 32, 64} with TN = 128 and NT = 256 (multi-tile dispatch for M > 64).
+// Rolled limb/diagonal and keccak_p12 loops keep VGPRs below 256 with zero ACO scratch spills on RDNA3.5.
+// Push constants tile_x_off / tile_y_off enable chunked Vulkan submissions against GPU TDR timeouts.
 
 #version 450
 #extension GL_ARB_gpu_shader_int64 : require
@@ -31,23 +27,18 @@
 #extension GL_EXT_integer_dot_product : require
 #endif
 
-#define R    128
+#define R          128
 #ifndef TM
-#define TM 128
+#define TM 64
 #endif
-#if TM == 128
-#define NT 512
-#define ROW_STRIDE 32
-#define TILE_H 64
-#else
-#define NT 256
+#define NT         256
 #define ROW_STRIDE 16
-#define TILE_H TM
-#endif
-#define RPT  (TM / ROW_STRIDE)
-#define KC   16
-#define KCH  (R / KC)
-#define M31  0x7FFFFFFFu
+#define RPT        (TM / ROW_STRIDE)
+#define OUTS       (8 * RPT)
+#define MAX_SUBS   ((TM / 16) * 8)
+#define KC         16
+#define KCH        (R / KC)
+#define M31        0x7FFFFFFFu
 
 #define F_HASH   1u
 #define F_Q      4u
@@ -66,8 +57,8 @@ layout(push_constant) uniform Args {
     uint kt;
     uint target_lo;
     uint target_hi;
-    uint pad0;
-    uint pad1;
+    uint tile_x_off; // starting 128-col tile index
+    uint tile_y_off; // starting TM-row tile index
 } args;
 
 layout(std430, binding = 0) readonly buffer BufA1 { uint a1[]; };     // A' (M x K) u32 in [0, M31)
@@ -79,23 +70,25 @@ layout(std430, binding = 5) readonly buffer BufMid {
     uint64_t mid[25];                                                 // state after 136-byte LPN-PoUW prefix
 };
 layout(std430, binding = 6) writeonly buffer BufC { uint cout_[]; };  // C' (n_out x N) u32 in [0, M31)
-layout(std430, binding = 7) writeonly buffer BufBest { uint bout[]; };// per tile: best_lo, best_hi, winners, l, s, subtiles
+layout(std430, binding = 7) writeonly buffer BufBest { uint bout[]; };// per workgroup tile: best_lo, best_hi, winners, l, s_abs, subtiles
 
-#define SAS 132
-#define SAS4 (SAS / 4)
+#define SAS         68
+#define SA_WORDS    (5 * 4 * SAS)
+#define SA_VECS     (SA_WORDS / 4)
+#define SB_STRIDE   132
+#define SB_VECS_ROW 33
+#define SB_WORDS    (4 * 4 * SB_STRIDE)
+#define TILE_WORDS  (TM * R)
 // Hashing starts after the slab product. Both phases reuse the same workgroup storage.
-#define SA_WORDS (5 * (KC / 4) * SAS)
-#define SB_WORDS (4 * (KC / 4) * SAS)
-#define TILE_WORDS (TILE_H * R)
 #if TILE_WORDS > SA_WORDS + SB_WORDS
 shared uvec4 scratch[TILE_WORDS / 4];
 #else
 shared uvec4 scratch[(SA_WORDS + SB_WORDS) / 4];
 #endif
-#define SA_RAW(idx) scratch[(idx) >> 2][(idx) & 3u]
+#define SA_RAW(idx)       scratch[(idx) >> 2][(idx) & 3u]
 #define SA(limb, k4, row) SA_RAW(((limb) * 4u + (k4)) * SAS + (row))
-#define SB(limb, k4, col) SA_RAW(SA_WORDS + ((limb) * 4u + (k4)) * SAS + (col))
-#define TILE_AT(idx) SA_RAW(idx)
+#define SB(limb, k4, col) SA_RAW(SA_WORDS + ((limb) * 4u + (k4)) * SB_STRIDE + (col))
+#define TILE_AT(idx)      SA_RAW(idx)
 
 const uint64_t RC[12] = uint64_t[12](
     0x000000008000808BUL, 0x800000000000008BUL, 0x8000000000008089UL, 0x8000000000008003UL,
@@ -105,7 +98,7 @@ const uint64_t RC[12] = uint64_t[12](
 uint64_t rotl(uint64_t x, uint s) { return (x << s) | (x >> (64u - s)); }
 
 void keccak_p12(inout uint64_t a[25]) {
-    [[unroll]] for (int rnd = 0; rnd < 12; ++rnd) {
+    [[dont_unroll]] for (int rnd = 0; rnd < 12; ++rnd) {
         uint64_t c0 = a[0] ^ a[5] ^ a[10] ^ a[15] ^ a[20];
         uint64_t c1 = a[1] ^ a[6] ^ a[11] ^ a[16] ^ a[21];
         uint64_t c2 = a[2] ^ a[7] ^ a[12] ^ a[17] ^ a[22];
@@ -204,60 +197,60 @@ uint add31(uint a, uint b) {
     return s >= M31 ? (s - M31) : s;
 }
 
-// Byte b (0..1033) of the full LPN-PoUW ticket tail (meta[10] || 256 little-endian u32s).
-uint tail_byte(uint b, uint64_t meta0, uint su_abs, uint su_loc, uint sv) {
-    if (b < 8u) {
-        return uint(meta0 >> (8u * b)) & 255u;
-    }
-    if (b == 8u) {
-        return su_abs;
-    }
-    if (b == 9u) {
-        return sv;
-    }
-    const uint q = b - 10u;
-    const uint w = q >> 2;
-    const uint val = TILE_AT((su_loc * 16u + (w >> 4)) * R + sv * 16u + (w & 15u));
-    return (val >> (8u * (q & 3u))) & 255u;
-}
-
-uint64_t tail_word(uint b0, uint64_t meta0, uint su_abs, uint su_loc, uint sv) {
-    uint64_t w = 0UL;
-    [[unroll]] for (uint x = 0u; x < 8u; ++x) {
-        w |= uint64_t(tail_byte(b0 + x, meta0, su_abs, su_loc, sv)) << (8u * x);
-    }
-    return w;
+// Pure 32-bit exact Mersenne accumulate: acc += (d << sh) mod M31, keeping acc <= 0x80000000u.
+// Valid for acc <= 0x80000000u, d < 2^22, sh in {0, 1, 8, 9, 16, 17, 24}, rsh = 31 - sh.
+uint acc_m31_shift(uint acc, uint d, uint sh, uint rsh) {
+    const uint t1 = acc + ((d << sh) & M31);
+    const uint t2 = (t1 & M31) + (t1 >> 31) + (d >> rsh);
+    return (t2 & M31) + (t2 >> 31);
 }
 
 // Consensus default: TurboSHAKE256(0x13; prefix || meta[10] || 1024-byte M31 sub-tile).
-// Tail = 1034 bytes = 7 * 136 + 82 bytes -> 8 Keccak-p12 permutations from header midstate.
-uint64_t ticket_full(uint64_t meta0, uint su_abs, uint su_loc, uint sv) {
+// Tail = 1034 bytes = 7 * 136 + 82 bytes -> 8 Keccak-p12 permutations from contiguous 256-word scratch slice.
+uint64_t ticket_full(uint64_t meta0, uint su_abs, uint sv_abs, uint base) {
     uint64_t a[25];
     [[unroll]] for (int q = 0; q < 25; ++q) {
         a[q] = mid[q];
     }
-    for (uint blk = 0u; blk < 7u; ++blk) {
-        const uint base = blk * 136u;
-        for (uint w = 0u; w < 17u; ++w) {
-            a[w] ^= tail_word(base + 8u * w, meta0, su_abs, su_loc, sv);
+    uint64_t carry = uint64_t(su_abs) | (uint64_t(sv_abs) << 8);
+    uint idx = base;
+    [[dont_unroll]] for (uint blk = 0u; blk < 8u; ++blk) {
+        if (blk == 0u) {
+            a[0] ^= meta0;
+        } else {
+            const uint t0 = TILE_AT(idx);
+            const uint t1 = TILE_AT(idx + 1u);
+            a[0] ^= carry | (uint64_t(t0) << 16) | (uint64_t(t1) << 48);
+            carry = uint64_t(t1 >> 16);
+            idx += 2u;
+        }
+        [[unroll]] for (uint w = 1u; w < 10u; ++w) {
+            const uint t0 = TILE_AT(idx);
+            const uint t1 = TILE_AT(idx + 1u);
+            a[w] ^= carry | (uint64_t(t0) << 16) | (uint64_t(t1) << 48);
+            carry = uint64_t(t1 >> 16);
+            idx += 2u;
+        }
+        if (blk < 7u) {
+            [[unroll]] for (uint w = 10u; w < 17u; ++w) {
+                const uint t0 = TILE_AT(idx);
+                const uint t1 = TILE_AT(idx + 1u);
+                a[w] ^= carry | (uint64_t(t0) << 16) | (uint64_t(t1) << 48);
+                carry = uint64_t(t1 >> 16);
+                idx += 2u;
+            }
+        } else {
+            a[10] ^= carry | (0x13UL << 16);
+            a[16] ^= 0x80UL << 56;
         }
         keccak_p12(a);
     }
-    // Final partial block: bytes 952..1033 (82 bytes = 10 words + 2 bytes), domain 0x13 at byte 82, 0x80 at byte 135.
-    for (uint w = 0u; w < 10u; ++w) {
-        a[w] ^= tail_word(952u + 8u * w, meta0, su_abs, su_loc, sv);
-    }
-    a[10] ^= uint64_t(tail_byte(1032u, meta0, su_abs, su_loc, sv))
-           | (uint64_t(tail_byte(1033u, meta0, su_abs, su_loc, sv)) << 8)
-           | (0x13UL << 16);
-    a[16] ^= 0x80UL << 56;
-    keccak_p12(a);
     return a[0];
 }
 
 void main() {
-    const uint j = gl_WorkGroupID.x;
-    const uint i = gl_WorkGroupID.y;
+    const uint j = gl_WorkGroupID.x + args.tile_x_off;
+    const uint gy = gl_WorkGroupID.y + args.tile_y_off;
     const uint tid = gl_LocalInvocationID.x;
     const uint K = args.K;
     const uint N = args.N;
@@ -266,14 +259,19 @@ void main() {
     const bool has_q = (args.flags & F_Q) != 0u;
     const bool w_only = (args.flags & F_WONLY) != 0u;
     const uint64_t target = (uint64_t(args.target_hi) << 32) | uint64_t(args.target_lo);
-    const uint rows_here = min(uint(R), args.M - i * R);
+
+    const uint row0 = gy * uint(TM);
+    const uint bi = row0 >> 7;
+    const uint su_base = (row0 & 127u) >> 4;
+    const uint rows_here = min(uint(TM), args.M - row0);
     const uint n_su = rows_here >> 4;
+    const uint n_subs = n_su * 8u;
 
     const uint tx = tid & 15u;
     const uint ty = tid >> 4;
 
-    uint csum[8 * RPT];
-    [[unroll]] for (int q = 0; q < 8 * RPT; ++q) {
+    uint csum[OUTS];
+    [[unroll]] for (int q = 0; q < OUTS; ++q) {
         csum[q] = 0u;
     }
     uint64_t best = 0xFFFFFFFFFFFFFFFFUL;
@@ -283,59 +281,50 @@ void main() {
     const uint SH[7] = uint[7](0u, 8u, 16u, 24u, 1u, 9u, 17u);
 
     for (uint l = 0u; l < kt; ++l) {
-        // -----------------------------------------------------------------
-        // Half 1: A'_l * W_l (5 unsigned u7 limbs x signed PTQ1_0 trits)
-        // Exact integer accumulation into w_lo/w_hi (i32) with ONE red31_i64 per slab.
-        // -----------------------------------------------------------------
-        int w_lo[8 * RPT];
-        int w_hi[8 * RPT];
-        [[unroll]] for (int q = 0; q < 8 * RPT; ++q) {
+        // Half 1: A'_l * W_l (5 unsigned u7 limbs x signed PTQ1_0 trits).
+        int w_lo[OUTS];
+        int w_hi[OUTS];
+        [[unroll]] for (int q = 0; q < OUTS; ++q) {
             w_lo[q] = 0;
             w_hi[q] = 0;
         }
 
         for (uint c = 0u; c < uint(KCH); ++c) {
             barrier();
-            // Load A'_l (TM x 16 u32s) -> 5 unsigned u7 byte-packed limbs in sa4.
-            {
+            if (tid < uint(TM) * 4u) {
                 const uint kb = l * R + c * KC;
-                for (uint idx = tid; idx < uint(TM) * 4u; idx += uint(NT)) {
-                    const uint k4 = idx & 3u;
-                    const uint row = idx >> 2;
-                    uint v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u;
-                    if (row < rows_here) {
-                        const uint g = (i * R + row) * K + kb + 4u * k4;
-                        v0 = a1[g];
-                        v1 = a1[g + 1u];
-                        v2 = a1[g + 2u];
-                        v3 = a1[g + 3u];
-                    }
-                    SA(0u, k4, row) = (v0 & 0x7Fu) | ((v1 & 0x7Fu) << 8) | ((v2 & 0x7Fu) << 16) | ((v3 & 0x7Fu) << 24);
-                    SA(1u, k4, row) = ((v0 >> 7) & 0x7Fu) | (((v1 >> 7) & 0x7Fu) << 8) | (((v2 >> 7) & 0x7Fu) << 16) | (((v3 >> 7) & 0x7Fu) << 24);
-                    SA(2u, k4, row) = ((v0 >> 14) & 0x7Fu) | (((v1 >> 14) & 0x7Fu) << 8) | (((v2 >> 14) & 0x7Fu) << 16) | (((v3 >> 14) & 0x7Fu) << 24);
-                    SA(3u, k4, row) = ((v0 >> 21) & 0x7Fu) | (((v1 >> 21) & 0x7Fu) << 8) | (((v2 >> 21) & 0x7Fu) << 16) | (((v3 >> 21) & 0x7Fu) << 24);
-                    SA(4u, k4, row) = ((v0 >> 28) & 0x07u) | (((v1 >> 28) & 0x07u) << 8) | (((v2 >> 28) & 0x07u) << 16) | (((v3 >> 28) & 0x07u) << 24);
+                const uint k4 = tid & 3u;
+                const uint row = tid >> 2;
+                uint v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u;
+                if (row < rows_here) {
+                    const uint g = (row0 + row) * K + kb + 4u * k4;
+                    v0 = a1[g];
+                    v1 = a1[g + 1u];
+                    v2 = a1[g + 2u];
+                    v3 = a1[g + 3u];
                 }
+                SA(0u, k4, row) = (v0 & 0x7Fu) | ((v1 & 0x7Fu) << 8) | ((v2 & 0x7Fu) << 16) | ((v3 & 0x7Fu) << 24);
+                SA(1u, k4, row) = ((v0 >> 7) & 0x7Fu) | (((v1 >> 7) & 0x7Fu) << 8) | (((v2 >> 7) & 0x7Fu) << 16) | (((v3 >> 7) & 0x7Fu) << 24);
+                SA(2u, k4, row) = ((v0 >> 14) & 0x7Fu) | (((v1 >> 14) & 0x7Fu) << 8) | (((v2 >> 14) & 0x7Fu) << 16) | (((v3 >> 14) & 0x7Fu) << 24);
+                SA(3u, k4, row) = ((v0 >> 21) & 0x7Fu) | (((v1 >> 21) & 0x7Fu) << 8) | (((v2 >> 21) & 0x7Fu) << 16) | (((v3 >> 21) & 0x7Fu) << 24);
+                SA(4u, k4, row) = ((v0 >> 28) & 0x07u) | (((v1 >> 28) & 0x07u) << 8) | (((v2 >> 28) & 0x07u) << 16) | (((v3 >> 28) & 0x07u) << 24);
             }
-            // Load W_l (16 x 128 PTQ1_0 trits) -> 1 signed i8 byte-packed limb in scratch[SA_WORDS / 4 + 0].
-            {
-                for (uint idx = tid; idx < 512u; idx += uint(NT)) {
-                    const uint col = idx & 127u;
-                    const uint k4 = idx >> 7;
-                    const uint blk = ((j * R + col) * kt + l) * 28u;
-                    SB(0u, k4, col) = ptq1_trits4(blk, c * KC + 4u * k4);
-                }
+            for (uint idx = tid; idx < 512u; idx += uint(NT)) {
+                const uint col = idx & 127u;
+                const uint k4 = idx >> 7;
+                const uint blk = ((j * R + col) * kt + l) * 28u;
+                SB(0u, k4, col) = ptq1_trits4(blk, c * KC + 4u * k4);
             }
             barrier();
 
-            [[unroll]] for (uint b = 0u; b < 5u; ++b) {
-                int d[8 * RPT];
-                [[unroll]] for (int q = 0; q < 8 * RPT; ++q) {
+            [[dont_unroll]] for (uint b = 0u; b < 5u; ++b) {
+                int d[OUTS];
+                [[unroll]] for (int q = 0; q < OUTS; ++q) {
                     d[q] = 0;
                 }
                 [[unroll]] for (uint k4 = 0u; k4 < 4u; ++k4) {
-                    const uvec4 b_lo = scratch[SA_WORDS / 4 + k4 * SAS4 + tx];
-                    const uvec4 b_hi = scratch[SA_WORDS / 4 + k4 * SAS4 + 16u + tx];
+                    const uvec4 b_lo = scratch[SA_VECS + k4 * SB_VECS_ROW + tx];
+                    const uvec4 b_hi = scratch[SA_VECS + k4 * SB_VECS_ROW + 16u + tx];
                     [[unroll]] for (int x = 0; x < RPT; ++x) {
                         const uint av = SA(b, k4, ty + uint(ROW_STRIDE) * uint(x));
                         [[unroll]] for (int y = 0; y < 8; ++y) {
@@ -352,197 +341,149 @@ void main() {
                         }
                     }
                 }
-                [[unroll]] for (int q = 0; q < 8 * RPT; ++q) {
-                    if (b == 0u)      w_lo[q] += d[q];
-                    else if (b == 1u) w_lo[q] += d[q] << 7;
-                    else if (b == 2u) w_lo[q] += d[q] << 14;
-                    else if (b == 3u) w_hi[q] += d[q];
-                    else              w_hi[q] += d[q] << 7;
+                if (b < 3u) {
+                    const uint sh = b * 7u;
+                    [[unroll]] for (int q = 0; q < OUTS; ++q) {
+                        w_lo[q] += d[q] << sh;
+                    }
+                } else {
+                    const uint sh = (b - 3u) * 7u;
+                    [[unroll]] for (int q = 0; q < OUTS; ++q) {
+                        w_hi[q] += d[q] << sh;
+                    }
                 }
             }
         }
 
-        // Apply group scale q, reduce Half 1 mod M31, and seed p_acc directly (no separate live m_acc during Half 2!).
-        uint64_t p_acc[8 * RPT];
+        // Apply group scale q, reduce Half 1 mod M31 into 32-bit m_acc.
+        uint m_acc[OUTS];
         [[unroll]] for (int y = 0; y < 8; ++y) {
             const uint n_col = j * R + 64u * uint(y >> 2) + 4u * tx + uint(y & 3);
             const int64_t qv = has_q ? int64_t(int(byte_at_wq(n_col * kt + l) << 24) >> 24) : 1L;
             [[unroll]] for (int x = 0; x < RPT; ++x) {
                 const int idx = x * 8 + y;
                 const int64_t total = (int64_t(w_lo[idx]) + (int64_t(w_hi[idx]) << 21)) * qv;
-                p_acc[idx] = uint64_t(red31_i64(total));
+                m_acc[idx] = red31_i64(total);
             }
         }
 
-        // -----------------------------------------------------------------
-        // Half 2: P_l * F_{R,j} (4 unsigned u8 limbs x 4 unsigned u8 limbs)
-        // Outer k4 reads sb4 ONCE across all RPT rows; fused p_acc saves 32 VGPRs with ONE red31_u64 per slab.
-        // -----------------------------------------------------------------
+        // Half 2: P_l * F_{R,j} (4x4 unsigned u8 limbs, pure 32-bit Mersenne fold into m_acc).
         if (!w_only) {
             for (uint c = 0u; c < uint(KCH); ++c) {
                 barrier();
-                // Load P_l (TM x 16 u32s) -> 4 unsigned u8 byte-packed limbs in sa4[0..3].
-                {
+                if (tid < uint(TM) * 4u) {
                     const uint kb = l * R + c * KC;
-                    for (uint idx = tid; idx < uint(TM) * 4u; idx += uint(NT)) {
-                        const uint k4 = idx & 3u;
-                        const uint row = idx >> 2;
-                        uint v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u;
-                        if (row < rows_here) {
-                            const uint g = (i * R + row) * K + kb + 4u * k4;
-                            v0 = pl[g];
-                            v1 = pl[g + 1u];
-                            v2 = pl[g + 2u];
-                            v3 = pl[g + 3u];
-                        }
-                        SA(0u, k4, row) = (v0 & 0xFFu) | ((v1 & 0xFFu) << 8) | ((v2 & 0xFFu) << 16) | ((v3 & 0xFFu) << 24);
-                        SA(1u, k4, row) = ((v0 >> 8) & 0xFFu) | (((v1 >> 8) & 0xFFu) << 8) | (((v2 >> 8) & 0xFFu) << 16) | (((v3 >> 8) & 0xFFu) << 24);
-                        SA(2u, k4, row) = ((v0 >> 16) & 0xFFu) | (((v1 >> 16) & 0xFFu) << 8) | (((v2 >> 16) & 0xFFu) << 16) | (((v3 >> 16) & 0xFFu) << 24);
-                        SA(3u, k4, row) = ((v0 >> 24) & 0xFFu) | (((v1 >> 24) & 0xFFu) << 8) | (((v2 >> 24) & 0xFFu) << 16) | (((v3 >> 24) & 0xFFu) << 24);
+                    const uint k4 = tid & 3u;
+                    const uint row = tid >> 2;
+                    uint v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u;
+                    if (row < rows_here) {
+                        const uint g = (row0 + row) * K + kb + 4u * k4;
+                        v0 = pl[g];
+                        v1 = pl[g + 1u];
+                        v2 = pl[g + 2u];
+                        v3 = pl[g + 3u];
                     }
+                    SA(0u, k4, row) = (v0 & 0xFFu) | ((v1 & 0xFFu) << 8) | ((v2 & 0xFFu) << 16) | ((v3 & 0xFFu) << 24);
+                    SA(1u, k4, row) = ((v0 >> 8) & 0xFFu) | (((v1 >> 8) & 0xFFu) << 8) | (((v2 >> 8) & 0xFFu) << 16) | (((v3 >> 8) & 0xFFu) << 24);
+                    SA(2u, k4, row) = ((v0 >> 16) & 0xFFu) | (((v1 >> 16) & 0xFFu) << 8) | (((v2 >> 16) & 0xFFu) << 16) | (((v3 >> 16) & 0xFFu) << 24);
+                    SA(3u, k4, row) = ((v0 >> 24) & 0xFFu) | (((v1 >> 24) & 0xFFu) << 8) | (((v2 >> 24) & 0xFFu) << 16) | (((v3 >> 24) & 0xFFu) << 24);
                 }
-                // Load F_{R,j} (16 x 128 u32s) -> 4 unsigned u8 byte-packed limbs in scratch[SA_WORDS / 4 + 0..3].
-                {
-                    for (uint idx = tid; idx < 512u; idx += uint(NT)) {
-                        const uint col = idx & 127u;
-                        const uint k4 = idx >> 7;
-                        const uint d0 = c * KC + 4u * k4;
-                        const uint col_g = j * R + col;
-                        const uint f0 = fr[d0 * N + col_g];
-                        const uint f1 = fr[(d0 + 1u) * N + col_g];
-                        const uint f2 = fr[(d0 + 2u) * N + col_g];
-                        const uint f3 = fr[(d0 + 3u) * N + col_g];
-                        SB(0u, k4, col) = (f0 & 0xFFu) | ((f1 & 0xFFu) << 8) | ((f2 & 0xFFu) << 16) | ((f3 & 0xFFu) << 24);
-                        SB(1u, k4, col) = ((f0 >> 8) & 0xFFu) | (((f1 >> 8) & 0xFFu) << 8) | (((f2 >> 8) & 0xFFu) << 16) | (((f3 >> 8) & 0xFFu) << 24);
-                        SB(2u, k4, col) = ((f0 >> 16) & 0xFFu) | (((f1 >> 16) & 0xFFu) << 8) | (((f2 >> 16) & 0xFFu) << 16) | (((f3 >> 16) & 0xFFu) << 24);
-                        SB(3u, k4, col) = ((f0 >> 24) & 0xFFu) | (((f1 >> 24) & 0xFFu) << 8) | (((f2 >> 24) & 0xFFu) << 16) | (((f3 >> 24) & 0xFFu) << 24);
-                    }
+                for (uint idx = tid; idx < 512u; idx += uint(NT)) {
+                    const uint col = idx & 127u;
+                    const uint k4 = idx >> 7;
+                    const uint d0 = c * KC + 4u * k4;
+                    const uint col_g = j * R + col;
+                    const uint f0 = fr[d0 * N + col_g];
+                    const uint f1 = fr[(d0 + 1u) * N + col_g];
+                    const uint f2 = fr[(d0 + 2u) * N + col_g];
+                    const uint f3 = fr[(d0 + 3u) * N + col_g];
+                    SB(0u, k4, col) = (f0 & 0xFFu) | ((f1 & 0xFFu) << 8) | ((f2 & 0xFFu) << 16) | ((f3 & 0xFFu) << 24);
+                    SB(1u, k4, col) = ((f0 >> 8) & 0xFFu) | (((f1 >> 8) & 0xFFu) << 8) | (((f2 >> 8) & 0xFFu) << 16) | (((f3 >> 8) & 0xFFu) << 24);
+                    SB(2u, k4, col) = ((f0 >> 16) & 0xFFu) | (((f1 >> 16) & 0xFFu) << 8) | (((f2 >> 16) & 0xFFu) << 16) | (((f3 >> 16) & 0xFFu) << 24);
+                    SB(3u, k4, col) = ((f0 >> 24) & 0xFFu) | (((f1 >> 24) & 0xFFu) << 8) | (((f2 >> 24) & 0xFFu) << 16) | (((f3 >> 24) & 0xFFu) << 24);
                 }
                 barrier();
 
-                // Group 16 limb pairs into 7 diagonals s = ba + bb with exact Mersenne shift SH[s].
-                [[unroll]] for (uint s = 0u; s < 7u; ++s) {
-                    uint d[8 * RPT];
-                    [[unroll]] for (int q = 0; q < 8 * RPT; ++q) {
+                [[dont_unroll]] for (uint s = 0u; s < 7u; ++s) {
+                    uint d[OUTS];
+                    [[unroll]] for (int q = 0; q < OUTS; ++q) {
                         d[q] = 0u;
                     }
                     const uint ba_lo = s >= 3u ? (s - 3u) : 0u;
                     const uint ba_hi = min(s, 3u);
-                    [[unroll]] for (uint ba = 0u; ba < 4u; ++ba) {
-                        if (ba >= ba_lo && ba <= ba_hi) {
-                            const uint bb = s - ba;
-                            [[unroll]] for (uint k4 = 0u; k4 < 4u; ++k4) {
-                                const uvec4 b_lo = scratch[SA_WORDS / 4 + (bb * 4u + k4) * SAS4 + tx];
-                                const uvec4 b_hi = scratch[SA_WORDS / 4 + (bb * 4u + k4) * SAS4 + 16u + tx];
-                                [[unroll]] for (int x = 0; x < RPT; ++x) {
-                                    const uint av = SA(ba, k4, ty + uint(ROW_STRIDE) * uint(x));
-                                    [[unroll]] for (int y = 0; y < 8; ++y) {
-                                        const uint bv = y < 4 ? b_lo[y & 3] : b_hi[y & 3];
+                    [[dont_unroll]] for (uint ba = ba_lo; ba <= ba_hi; ++ba) {
+                        const uint bb = s - ba;
+                        [[unroll]] for (uint k4 = 0u; k4 < 4u; ++k4) {
+                            const uvec4 b_lo = scratch[SA_VECS + (bb * 4u + k4) * SB_VECS_ROW + tx];
+                            const uvec4 b_hi = scratch[SA_VECS + (bb * 4u + k4) * SB_VECS_ROW + 16u + tx];
+                            [[unroll]] for (int x = 0; x < RPT; ++x) {
+                                const uint av = SA(ba, k4, ty + uint(ROW_STRIDE) * uint(x));
+                                [[unroll]] for (int y = 0; y < 8; ++y) {
+                                    const uint bv = y < 4 ? b_lo[y & 3] : b_hi[y & 3];
 #ifdef DPW_DOT4
-                                        d[x * 8 + y] = dotPacked4x8AccSatEXT(av, bv, d[x * 8 + y]);
+                                    d[x * 8 + y] = dotPacked4x8AccSatEXT(av, bv, d[x * 8 + y]);
 #else
-                                        uint sum = d[x * 8 + y];
-                                        [[unroll]] for (int e = 0; e < 4; ++e) {
-                                            sum += ((av >> (8 * e)) & 255u) * ((bv >> (8 * e)) & 255u);
-                                        }
-                                        d[x * 8 + y] = sum;
-#endif
+                                    uint sum = d[x * 8 + y];
+                                    [[unroll]] for (int e = 0; e < 4; ++e) {
+                                        sum += ((av >> (8 * e)) & 255u) * ((bv >> (8 * e)) & 255u);
                                     }
+                                    d[x * 8 + y] = sum;
+#endif
                                 }
                             }
                         }
                     }
                     const uint sh = SH[s];
-                    [[unroll]] for (int q = 0; q < 8 * RPT; ++q) {
-                        p_acc[q] += uint64_t(d[q]) << sh;
+                    const uint rsh = 31u - sh;
+                    [[unroll]] for (int q = 0; q < OUTS; ++q) {
+                        m_acc[q] = acc_m31_shift(m_acc[q], d[q], sh, rsh);
                     }
                 }
             }
         }
 
-        uint m_acc[8 * RPT];
-        [[unroll]] for (int q = 0; q < 8 * RPT; ++q) {
-            m_acc[q] = red31_u64(p_acc[q]);
+        // Canonicalize M mod M31, update C', and scatter sub-tile-contiguously for hashing.
+        if (do_hash) {
+            barrier();
         }
-
-        // Update C' += M mod M31.
-        [[unroll]] for (int q = 0; q < 8 * RPT; ++q) {
-            csum[q] = add31(csum[q], m_acc[q]);
+        [[unroll]] for (int x = 0; x < RPT; ++x) {
+            const uint u = ty + uint(ROW_STRIDE) * uint(x);
+            const uint su_loc = u >> 4;
+            const uint r_sub = u & 15u;
+            [[unroll]] for (int y = 0; y < 8; ++y) {
+                const int idx = x * 8 + y;
+                const uint v = m_acc[idx] >= M31 ? (m_acc[idx] - M31) : m_acc[idx];
+                csum[idx] = add31(csum[idx], v);
+                if (do_hash) {
+                    const uint col = 64u * uint(y >> 2) + 4u * tx + uint(y & 3);
+                    const uint sv_loc = col >> 4;
+                    const uint c_sub = col & 15u;
+                    TILE_AT((su_loc * 8u + sv_loc) * 256u + r_sub * 16u + c_sub) = v;
+                }
+            }
         }
 
         if (do_hash) {
-            const uint64_t meta0 = (uint64_t(i & 0xFFFFu) << 16)
-                                 | (uint64_t(l & 0xFFFFu) << 32)
-                                 | (uint64_t(j & 0xFFFFu) << 48);
-#if TM == 128
-            // Two 64-row passes to keep tile LDS = 32 KiB.
-            // Pass 0: rows 0..63 (x = 0, 1).
             barrier();
-            [[unroll]] for (int x = 0; x < 2; ++x) {
-                const uint u = ty + uint(ROW_STRIDE) * uint(x);
-                [[unroll]] for (int y = 0; y < 8; ++y) {
-                    const uint col = 64u * uint(y >> 2) + 4u * tx + uint(y & 3);
-                    TILE_AT(u * R + col) = m_acc[x * 8 + y];
-                }
-            }
-            barrier();
-            if (tid < 32u && tid < 8u * n_su) {
-                const uint su = tid >> 3;
-                const uint sv = tid & 7u;
-                const uint64_t z = ticket_full(meta0, su, su, sv);
+            if (tid < n_subs) {
+                const uint su_loc = tid >> 3;
+                const uint sv_loc = tid & 7u;
+                const uint64_t meta0 = (uint64_t(bi & 0xFFFFu) << 16)
+                                     | (uint64_t(l & 0xFFFFu) << 32)
+                                     | (uint64_t(j & 0xFFFFu) << 48);
+                const uint64_t z = ticket_full(meta0, su_base + su_loc, sv_loc, tid * 256u);
                 winners += z < target ? 1u : 0u;
                 if (z < best) {
                     best = z;
                     best_l = l;
                 }
             }
-            // Pass 1: rows 64..127 (x = 2, 3).
-            barrier();
-            [[unroll]] for (int x = 2; x < 4; ++x) {
-                const uint u_loc = ty + uint(ROW_STRIDE) * uint(x - 2);
-                [[unroll]] for (int y = 0; y < 8; ++y) {
-                    const uint col = 64u * uint(y >> 2) + 4u * tx + uint(y & 3);
-                    TILE_AT(u_loc * R + col) = m_acc[x * 8 + y];
-                }
-            }
-            barrier();
-            if (tid >= 32u && tid < 64u && tid < 8u * n_su) {
-                const uint su = tid >> 3;
-                const uint sv = tid & 7u;
-                const uint64_t z = ticket_full(meta0, su, su - 4u, sv);
-                winners += z < target ? 1u : 0u;
-                if (z < best) {
-                    best = z;
-                    best_l = l;
-                }
-            }
-#else
-            barrier();
-            [[unroll]] for (int x = 0; x < RPT; ++x) {
-                const uint u = ty + uint(ROW_STRIDE) * uint(x);
-                [[unroll]] for (int y = 0; y < 8; ++y) {
-                    const uint col = 64u * uint(y >> 2) + 4u * tx + uint(y & 3);
-                    TILE_AT(u * R + col) = m_acc[x * 8 + y];
-                }
-            }
-            barrier();
-            if (tid < 8u * n_su) {
-                const uint su = tid >> 3;
-                const uint sv = tid & 7u;
-                const uint64_t z = ticket_full(meta0, su, su, sv);
-                winners += z < target ? 1u : 0u;
-                if (z < best) {
-                    best = z;
-                    best_l = l;
-                }
-            }
-#endif
         }
     }
 
     // Write C' rows < n_out.
     [[unroll]] for (int x = 0; x < RPT; ++x) {
-        const uint row = i * R + ty + uint(ROW_STRIDE) * uint(x);
+        const uint row = row0 + ty + uint(ROW_STRIDE) * uint(x);
         if (row < args.n_out) {
             const uint base = row * N + j * R;
             [[unroll]] for (int y = 0; y < 8; ++y) {
@@ -552,34 +493,34 @@ void main() {
         }
     }
 
-    // Workgroup reduction of the 64 per-sub-tile bests (identical tie-breaking to dpw_mine.comp).
+    // Workgroup reduction of the per-sub-tile bests into canonical (su_abs * 8 + sv) slot.
     barrier();
-    if (tid < 64u) {
+    if (tid < uint(MAX_SUBS)) {
         SA_RAW(2u * tid) = uint(best);
         SA_RAW(2u * tid + 1u) = uint(best >> 32);
-        SA_RAW(128u + tid) = best_l;
-        SA_RAW(192u + tid) = winners;
+        SA_RAW(2u * uint(MAX_SUBS) + tid) = best_l;
+        SA_RAW(3u * uint(MAX_SUBS) + tid) = winners;
     }
     barrier();
     if (tid == 0u) {
         uint64_t ob = 0xFFFFFFFFFFFFFFFFUL;
-        uint ol = 0u, os = 0u, ow = 0u;
-        for (uint s = 0u; s < 64u; ++s) {
+        uint ol = 0u, os_loc = 0u, ow = 0u;
+        for (uint s = 0u; s < n_subs; ++s) {
             const uint64_t b = (uint64_t(SA_RAW(2u * s + 1u)) << 32) | uint64_t(SA_RAW(2u * s));
-            const uint bl = SA_RAW(128u + s);
-            ow += SA_RAW(192u + s);
+            const uint bl = SA_RAW(2u * uint(MAX_SUBS) + s);
+            ow += SA_RAW(3u * uint(MAX_SUBS) + s);
             if (b < ob || (b == ob && bl < ol)) {
                 ob = b;
                 ol = bl;
-                os = s;
+                os_loc = s;
             }
         }
-        const uint o = (i * (N / R) + j) * 6u;
+        const uint o = (gy * (N / R) + j) * 6u;
         bout[o] = uint(ob);
         bout[o + 1u] = uint(ob >> 32);
         bout[o + 2u] = ow;
         bout[o + 3u] = ol;
-        bout[o + 4u] = os;
-        bout[o + 5u] = do_hash ? 8u * n_su * kt : 0u;
+        bout[o + 4u] = su_base * 8u + os_loc;
+        bout[o + 5u] = do_hash ? n_subs * kt : 0u;
     }
 }

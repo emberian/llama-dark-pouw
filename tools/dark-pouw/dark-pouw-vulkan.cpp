@@ -66,12 +66,6 @@ const uint32_t LPN_SPV_64_DOT4[] = {
 const uint32_t LPN_SPV_64_SCALAR[] = {
 #include "lpn_pouw_tm64_scalar.spv.inc"
 };
-const uint32_t LPN_SPV_128_DOT4[] = {
-#include "lpn_pouw_tm128_dot4.spv.inc"
-};
-const uint32_t LPN_SPV_128_SCALAR[] = {
-#include "lpn_pouw_tm128_scalar.spv.inc"
-};
 const uint32_t SPV_LIFT_DOT4[] = {
 #include "dpw_lift_dot4.spv.inc"
 };
@@ -110,6 +104,8 @@ struct spv_ref {
     size_t bytes;
 };
 constexpr int N_TM = 4;
+constexpr int N_LPN_TM = 3;
+constexpr int LPN_TN = R;
 constexpr int MAX_BATCH_PLANES = 9;
 constexpr int TM_ROWS[N_TM] = {16, 32, 64, 128};
 const spv_ref SPV[N_TM][2] = {
@@ -118,11 +114,10 @@ const spv_ref SPV[N_TM][2] = {
     {{SPV_64_SCALAR, sizeof(SPV_64_SCALAR)}, {SPV_64_DOT4, sizeof(SPV_64_DOT4)}},
     {{SPV_128_SCALAR, sizeof(SPV_128_SCALAR)}, {SPV_128_DOT4, sizeof(SPV_128_DOT4)}},
 };
-const spv_ref LPN_SPV[N_TM][2] = {
+const spv_ref LPN_SPV[N_LPN_TM][2] = {
     {{LPN_SPV_16_SCALAR, sizeof(LPN_SPV_16_SCALAR)}, {LPN_SPV_16_DOT4, sizeof(LPN_SPV_16_DOT4)}},
     {{LPN_SPV_32_SCALAR, sizeof(LPN_SPV_32_SCALAR)}, {LPN_SPV_32_DOT4, sizeof(LPN_SPV_32_DOT4)}},
     {{LPN_SPV_64_SCALAR, sizeof(LPN_SPV_64_SCALAR)}, {LPN_SPV_64_DOT4, sizeof(LPN_SPV_64_DOT4)}},
-    {{LPN_SPV_128_SCALAR, sizeof(LPN_SPV_128_SCALAR)}, {LPN_SPV_128_DOT4, sizeof(LPN_SPV_128_DOT4)}},
 };
 const spv_ref SPV_LIFT[2] = {
     {SPV_LIFT_SCALAR, sizeof(SPV_LIFT_SCALAR)},
@@ -177,8 +172,8 @@ struct gpu_ctx {
     VkPipelineLayout playout = VK_NULL_HANDLE;
     VkPipelineLayout playout_lift = VK_NULL_HANDLE;
     VkPipelineLayout playout_settle = VK_NULL_HANDLE;
-    VkPipeline lpn_pipe[4] = {};
-    VkPipeline pipe[4] = {}; // per row-tile variant TM_ROWS[v]
+    VkPipeline lpn_pipe[N_LPN_TM] = {};
+    VkPipeline pipe[N_TM] = {}; // per row-tile variant TM_ROWS[v]
     VkPipeline pipe_lift = VK_NULL_HANDLE;
     VkPipeline pipe_settle = VK_NULL_HANDLE;
     VkDescriptorPool dpool = VK_NULL_HANDLE;
@@ -776,8 +771,10 @@ void gpu_free(gpu_ctx * c) {
         if (c->fence) vkDestroyFence(c->dev, c->fence, nullptr);
         if (c->cpool) vkDestroyCommandPool(c->dev, c->cpool, nullptr);
         if (c->dpool) vkDestroyDescriptorPool(c->dev, c->dpool, nullptr);
-        for (int v = 0; v < N_TM; ++v) {
+        for (int v = 0; v < N_LPN_TM; ++v) {
             if (c->lpn_pipe[v]) vkDestroyPipeline(c->dev, c->lpn_pipe[v], nullptr);
+        }
+        for (int v = 0; v < N_TM; ++v) {
             if (c->pipe[v]) vkDestroyPipeline(c->dev, c->pipe[v], nullptr);
             if (c->shader[v]) vkDestroyShaderModule(c->dev, c->shader[v], nullptr);
         }
@@ -838,10 +835,8 @@ void gpu_weight_free(gpu_weight * gw) {
 
 bool gpu_async(const gpu_ctx *) { return true; }
 
-template<class F>
 static bool mine_begin(gpu_ctx * c, int slot_idx, gpu_weight * gw, int64_t m, int64_t k, int64_t n, int t, const header & h,
-                          const F * a1, const F * pl, const F * fr, uint64_t target, int flags, int64_t n_out, std::string & err) {
-    constexpr bool lpn = sizeof(F) == 4;
+                       const uint8_t * a1, const uint8_t * pl, const uint8_t * fr, uint64_t target, int flags, int64_t n_out, std::string & err) {
     if (slot_idx < 0 || slot_idx > 1 || c->sl[slot_idx].pending) {
         err = "slot busy or out of range";
         return false;
@@ -872,39 +867,12 @@ static bool mine_begin(gpu_ctx * c, int slot_idx, gpu_weight * gw, int64_t m, in
             if (m <= TM_ROWS[v]) { var = v; break; }
         }
     }
-    if (lpn && !c->lpn_pipe[var]) {
-        VkPhysicalDeviceProperties props;
-        vkGetPhysicalDeviceProperties(c->phys, &props);
-        const uint32_t tm = TM_ROWS[var];
-        const uint32_t shared = std::max(9u * 4 * 132 * 4, std::min(tm, 64u) * 128 * 4);
-        if (shared > props.limits.maxComputeSharedMemorySize ||
-                (tm == 128 ? 512u : 256u) > std::min(props.limits.maxComputeWorkGroupInvocations, props.limits.maxComputeWorkGroupSize[0])) {
-            err = "Vulkan workgroup limits are too small for this LPN tile";
-            return false;
-        }
-        const auto & spv = LPN_SPV[var][c->dot4];
-        VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        sm.codeSize = spv.bytes;
-        sm.pCode = spv.code;
-        VkShaderModule shader;
-        auto r = vkCreateShaderModule(c->dev, &sm, nullptr, &shader);
-        if (r != VK_SUCCESS) { err = vkerr("LPN shader", r); return false; }
-        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        ci.stage = VkPipelineShaderStageCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        ci.stage.module = shader;
-        ci.stage.pName = "main";
-        ci.layout = c->playout;
-        r = vkCreateComputePipelines(c->dev, VK_NULL_HANDLE, 1, &ci, nullptr, &c->lpn_pipe[var]);
-        vkDestroyShaderModule(c->dev, shader, nullptr);
-        if (r != VK_SUCCESS) { err = vkerr("LPN pipeline", r); return false; }
-    }
-    const size_t mk = (size_t) (m * k) * sizeof(F), rn = (size_t) R * n * sizeof(F);
+    const size_t mk = (size_t) (m * k), rn = (size_t) R * n;
     const int64_t n_out_buf = std::max<int64_t>(n_out, 1);
-    const size_t c_bytes = (size_t) n_out_buf * n * sizeof(F), best_bytes = (size_t) (mt * nt) * 24;
-    std::vector<uint8_t> mid(200 + (lpn ? 0 : 4 * NH_KEY_WORDS), 0);
+    const size_t c_bytes = (size_t) n_out_buf * n, best_bytes = (size_t) (mt * nt) * 24;
+    std::vector<uint8_t> mid(200 + 4 * NH_KEY_WORDS, 0);
     uint64_t ms[25];
-    if (lpn) lpn_midstate(h, ms); else h.ticket_midstate(ms);
+    h.ticket_midstate(ms);
     memcpy(mid.data(), ms, sizeof(ms));
     auto al = [](size_t x) { return (x + 15) / 16 * 16; };
     // Staging layout: a1 | pl | fr | mid, each 16-byte aligned.
@@ -951,7 +919,7 @@ static bool mine_begin(gpu_ctx * c, int slot_idx, gpu_weight * gw, int64_t m, in
     }
     vkCmdCopyBuffer(cb, S.up.b, S.d_mid.b, 1, &cps[3]);
     barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, lpn ? c->lpn_pipe[var] : c->pipe[var]);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe[var]);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->playout, 0, 1, &S.dset, 0, nullptr);
     vkCmdPushConstants(cb, c->playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES, push);
     vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, S.qpool, 0);
@@ -978,8 +946,7 @@ bool gpu_mine_plane_begin(gpu_ctx * c, int slot_idx, gpu_weight * gw, int64_t m,
     return mine_begin(c, slot_idx, gw, m, k, n, t, h, a1, pl, fr, target, flags, n_out, err);
 }
 
-template<class F>
-static bool mine_end(gpu_ctx * c, int slot_idx, std::vector<F> & c_prime, mine_stats & st, std::vector<mine_stats> * per_tile, gpu_run & run, std::string & err) {
+static bool mine_end(gpu_ctx * c, int slot_idx, std::vector<uint8_t> & c_prime, mine_stats & st, std::vector<mine_stats> * per_tile, gpu_run & run, std::string & err) {
     if (slot_idx < 0 || slot_idx > 1 || !c->sl[slot_idx].pending) {
         err = "no plane in flight on this slot";
         return false;
@@ -992,7 +959,7 @@ static bool mine_end(gpu_ctx * c, int slot_idx, std::vector<F> & c_prime, mine_s
         run.gpu_ms = (double) (tsv[1] - tsv[0]) * c->ts_period_ns * 1e-6;
     }
     const uint8_t * down = (const uint8_t *) S.down.map;
-    c_prime.resize(S.c_bytes / sizeof(F));
+    c_prime.resize(S.c_bytes);
     memcpy(c_prime.data(), down, S.c_bytes);
     const uint32_t * gb = (const uint32_t *) (down + S.c_off_best);
     const int64_t mt = S.mt, nt = S.nt;
@@ -1020,15 +987,214 @@ bool gpu_mine_plane_end(gpu_ctx * c, int slot_idx, std::vector<uint8_t> & c_prim
     return mine_end(c, slot_idx, c_prime, st, per_tile, run, err);
 }
 
+static bool ensure_lpn_pipe(gpu_ctx * c, int var, std::string & err) {
+    if (var < 0 || var >= N_LPN_TM) {
+        err = "LPN tile variant out of range";
+        return false;
+    }
+    if (c->lpn_pipe[var]) return true;
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(c->phys, &props);
+    const uint32_t tm = TM_ROWS[var];
+    const uint32_t sa_words = 5u * 4u * 68u;
+    const uint32_t sb_words = 4u * 4u * 132u;
+    const uint32_t shared = std::max(sa_words + sb_words, tm * (uint32_t) LPN_TN) * 4u;
+    if (shared > props.limits.maxComputeSharedMemorySize ||
+            256u > std::min(props.limits.maxComputeWorkGroupInvocations, props.limits.maxComputeWorkGroupSize[0])) {
+        err = "Vulkan workgroup limits are too small for this LPN tile";
+        return false;
+    }
+    const auto & spv = LPN_SPV[var][c->dot4];
+    VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    sm.codeSize = spv.bytes;
+    sm.pCode = spv.code;
+    VkShaderModule shader = VK_NULL_HANDLE;
+    auto r = vkCreateShaderModule(c->dev, &sm, nullptr, &shader);
+    if (r != VK_SUCCESS) { err = vkerr("LPN shader", r); return false; }
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage = VkPipelineShaderStageCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = shader;
+    ci.stage.pName = "main";
+    ci.layout = c->playout;
+    r = vkCreateComputePipelines(c->dev, VK_NULL_HANDLE, 1, &ci, nullptr, &c->lpn_pipe[var]);
+    vkDestroyShaderModule(c->dev, shader, nullptr);
+    if (r != VK_SUCCESS) { err = vkerr("LPN pipeline", r); return false; }
+    return true;
+}
+
+static int pick_lpn_tm_var(int64_t m) {
+    if (m <= 16) return 0;
+    if (m <= 32) return 1;
+    return 2; // TM = 64 multi-tile dispatch for all m > 32
+}
+
+static bool dispatch_lpn_chunked(
+        gpu_ctx * c, VkPipeline pipe, VkDescriptorSet dset,
+        VkCommandBuffer cb, VkFence fence, VkQueryPool qpool,
+        int64_t m, int64_t k, int64_t n, int64_t n_out,
+        uint32_t flags, uint64_t target, int tm, int tn,
+        VkBuffer up_src, VkBuffer up_dst, VkDeviceSize up_bytes,
+        double & gpu_ms_accum, std::string & err) {
+    const int64_t kt = k / R;
+    const int64_t wg_mt = (m + tm - 1) / tm;
+    const int64_t wg_nt = n / tn;
+    // Cap work per vkQueueSubmit so no single dispatch approaches Linux AMDGPU TDR.
+    const bool w_only = (flags & F_WONLY) != 0u;
+    const int64_t mac_budget = w_only ? 18000000000LL : 6000000000LL;
+    const int64_t tile_macs = std::max<int64_t>(1, (int64_t) tm * tn * k);
+    const int64_t max_tiles = std::max<int64_t>(1, (mac_budget + tile_macs - 1) / tile_macs);
+    const int64_t step_y = wg_nt <= max_tiles ? std::max<int64_t>(1, max_tiles / wg_nt) : 1;
+    const int64_t step_x = wg_nt <= max_tiles ? wg_nt : max_tiles;
+
+    bool did_upload = (up_bytes == 0);
+    for (int64_t gy0 = 0; gy0 < wg_mt; gy0 += step_y) {
+        const int64_t ny = std::min(step_y, wg_mt - gy0);
+        for (int64_t gx0 = 0; gx0 < wg_nt; gx0 += step_x) {
+            const int64_t nx = std::min(step_x, wg_nt - gx0);
+            const uint32_t push[12] = {
+                (uint32_t) m, (uint32_t) k, (uint32_t) n, (uint32_t) n_out,
+                M31, 0u, flags, (uint32_t) kt,
+                (uint32_t) target, (uint32_t) (target >> 32),
+                (uint32_t) gx0, (uint32_t) gy0
+            };
+            begin_cb(cb);
+            vkCmdResetQueryPool(cb, qpool, 0, 2);
+            if (!did_upload) {
+                VkBufferCopy cp_in{0, 0, up_bytes};
+                vkCmdCopyBuffer(cb, up_src, up_dst, 1, &cp_in);
+                barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+                did_upload = true;
+            }
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, 0);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->playout, 0, 1, &dset, 0, nullptr);
+            vkCmdPushConstants(cb, c->playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES, push);
+            vkCmdDispatch(cb, (uint32_t) nx, (uint32_t) ny, 1);
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 1);
+            vkEndCommandBuffer(cb);
+            if (!submit(c, cb, fence, err) || !wait_fence(c, fence, err)) return false;
+            uint64_t tsv[2] = {0, 0};
+            if (vkGetQueryPoolResults(c->dev, qpool, 0, 2, sizeof(tsv), tsv, sizeof(uint64_t),
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+                gpu_ms_accum += (double) (tsv[1] - tsv[0]) * c->ts_period_ns * 1e-6;
+            }
+        }
+    }
+    return true;
+}
+
+static void reduce_lpn_best(const uint32_t * gb, int64_t wg_mt, int64_t wg_nt, int tm, int tn, mine_stats & st) {
+    st = mine_stats();
+    for (int64_t gy = 0; gy < wg_mt; ++gy) {
+        const uint16_t bi = (uint16_t) ((gy * tm) / R);
+        for (int64_t gx = 0; gx < wg_nt; ++gx) {
+            const uint32_t * o = gb + 6 * (gy * wg_nt + gx);
+            mine_stats s;
+            s.best = (uint64_t) o[0] | ((uint64_t) o[1] << 32);
+            s.winners = o[2];
+            s.subtiles = o[5];
+            s.bi = bi;
+            s.bj = (uint16_t) ((gx * tn) / R);
+            s.bl = (uint16_t) o[3];
+            s.su = (uint8_t) (o[4] / 8);
+            s.sv = (uint8_t) (o[4] % 8);
+            st.merge(s);
+        }
+    }
+}
+
 bool gpu_lpn_mine(gpu_ctx * c, gpu_weight * gw, int64_t m, int64_t k, int64_t n, const header & h,
                   const uint32_t * a1, const uint32_t * pl, const uint32_t * fr, uint64_t target, int flags, int64_t n_out,
                   std::vector<uint32_t> & out, mine_stats & st, gpu_run & run, std::string & err) {
-    if (!c || !gw || !a1 || !lpn_shape(m, k, n) || n_out <= 0 || n_out > m || (flags & ~(GPU_HASH | GPU_WONLY)) || (!(flags & GPU_WONLY) && (!pl || !fr))) {
+    const double t0 = now_ms();
+    if (!c || !gw || !a1 || !lpn_shape(m, k, n) || gw->k != k || gw->n != n || n_out <= 0 || n_out > m ||
+        (flags & ~(GPU_HASH | GPU_WONLY)) || (!(flags & GPU_WONLY) && (!pl || !fr))) {
         err = "invalid LPN operands";
         return false;
     }
-    return mine_begin(c, 0, gw, m, k, n, 0, h, a1, pl, fr, target, flags, n_out, err) &&
-           mine_end(c, 0, out, st, nullptr, run, err);
+    const int var = pick_lpn_tm_var(m);
+    if (!ensure_lpn_pipe(c, var, err)) return false;
+    const int tm = TM_ROWS[var];
+    const int64_t wg_mt = (m + tm - 1) / tm;
+    const int64_t wg_nt = n / LPN_TN;
+    const bool w_only = (flags & GPU_WONLY) != 0;
+
+    const size_t align = (size_t) c->ssbo_align;
+    auto al = [&](size_t x) { return (x + align - 1) / align * align; };
+    const size_t b_mk = (size_t) m * (size_t) k * sizeof(uint32_t);
+    const size_t b_fr = (size_t) R * (size_t) n * sizeof(uint32_t);
+    const size_t b_mid = 200;
+    const size_t b_c = (size_t) n_out * (size_t) n * sizeof(uint32_t);
+    const size_t b_best = (size_t) (wg_mt * wg_nt) * 24;
+
+    size_t in_off = 0;
+    const size_t o_a1 = in_off; in_off += al(b_mk);
+    const size_t o_pl = in_off; if (!w_only) in_off += al(b_mk);
+    const size_t o_fr = in_off; if (!w_only) in_off += al(b_fr);
+    const size_t o_mid = in_off; in_off += al(b_mid);
+    const size_t o_c = 0, o_best = al(b_c), out_off = o_best + al(b_best);
+
+    if (!buf_ensure(c, c->l_up, in_off, true, err) || !buf_ensure(c, c->l_dev_in, in_off, false, err) ||
+        !buf_ensure(c, c->l_dev_out, out_off, false, err) || !buf_ensure(c, c->l_down, out_off, true, err)) {
+        return false;
+    }
+    uint8_t * up = (uint8_t *) c->l_up.map;
+    memcpy(up + o_a1, a1, b_mk);
+    if (!w_only) {
+        memcpy(up + o_pl, pl, b_mk);
+        memcpy(up + o_fr, fr, b_fr);
+    }
+    uint64_t ms[25];
+    lpn_midstate(h, ms);
+    memcpy(up + o_mid, ms, sizeof(ms));
+
+    const VkBuffer wq_b = gw->has_q ? gw->q.b : c->dummy.b;
+    VkDescriptorBufferInfo dbi[N_BIND] = {
+        {c->l_dev_in.b, o_a1, al(b_mk)},
+        {w_only ? c->dummy.b : c->l_dev_in.b, w_only ? 0 : o_pl, w_only ? VK_WHOLE_SIZE : al(b_mk)},
+        {gw->blocks.b, 0, VK_WHOLE_SIZE},
+        {wq_b, 0, VK_WHOLE_SIZE},
+        {w_only ? c->dummy.b : c->l_dev_in.b, w_only ? 0 : o_fr, w_only ? VK_WHOLE_SIZE : al(b_fr)},
+        {c->l_dev_in.b, o_mid, al(b_mid)},
+        {c->l_dev_out.b, o_c, al(b_c)},
+        {c->l_dev_out.b, o_best, al(b_best)},
+    };
+    VkWriteDescriptorSet wr[N_BIND];
+    for (uint32_t i = 0; i < N_BIND; ++i) {
+        wr[i] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        wr[i].dstSet = c->l_mine_dset[0];
+        wr[i].dstBinding = i;
+        wr[i].descriptorCount = 1;
+        wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wr[i].pBufferInfo = &dbi[i];
+    }
+    vkUpdateDescriptorSets(c->dev, N_BIND, wr, 0, nullptr);
+
+    const uint32_t kflags = (uint32_t) ((flags & GPU_HASH) | (gw->has_q ? F_Q : 0) | (w_only ? F_WONLY : 0));
+    run.gpu_ms = 0;
+    if (!dispatch_lpn_chunked(c, c->lpn_pipe[var], c->l_mine_dset[0], c->l_cb, c->l_fence, c->l_qpool,
+                              m, k, n, n_out, kflags, target, tm, LPN_TN,
+                              c->l_up.b, c->l_dev_in.b, (VkDeviceSize) in_off, run.gpu_ms, err)) {
+        return false;
+    }
+
+    VkCommandBuffer cb = c->l_cb;
+    begin_cb(cb);
+    VkBufferCopy cp_out{0, 0, (VkDeviceSize) out_off};
+    vkCmdCopyBuffer(cb, c->l_dev_out.b, c->l_down.b, 1, &cp_out);
+    barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    vkEndCommandBuffer(cb);
+    if (!submit(c, cb, c->l_fence, err) || !wait_fence(c, c->l_fence, err)) return false;
+
+    const uint8_t * down = (const uint8_t *) c->l_down.map;
+    out.resize((size_t) n_out * (size_t) n);
+    memcpy(out.data(), down + o_c, b_c);
+    reduce_lpn_best((const uint32_t *) (down + o_best), wg_mt, wg_nt, tm, LPN_TN, st);
+    run.wall_ms = now_ms() - t0;
+    return true;
 }
 
 bool gpu_mine_plane(gpu_ctx * c, gpu_weight * gw, int64_t m, int64_t k, int64_t n, int t, const header & h,
@@ -1465,47 +1631,6 @@ bool gpu_int8_gemm(gpu_ctx * c, gpu_weight * gw, const int8_t * a, int64_t rows,
     return true;
 }
 
-static bool ensure_lpn_pipe(gpu_ctx * c, int var, std::string & err) {
-    if (c->lpn_pipe[var]) return true;
-    VkPhysicalDeviceProperties props{};
-    vkGetPhysicalDeviceProperties(c->phys, &props);
-    const uint32_t tm = TM_ROWS[var];
-    const uint32_t shared = std::max(9u * 4u * 132u * 4u, std::min(tm, 64u) * 128u * 4u);
-    if (shared > props.limits.maxComputeSharedMemorySize ||
-            (tm == 128 ? 512u : 256u) > std::min(props.limits.maxComputeWorkGroupInvocations, props.limits.maxComputeWorkGroupSize[0])) {
-        err = "Vulkan workgroup limits are too small for this LPN tile";
-        return false;
-    }
-    const auto & spv = LPN_SPV[var][c->dot4];
-    VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    sm.codeSize = spv.bytes;
-    sm.pCode = spv.code;
-    VkShaderModule shader = VK_NULL_HANDLE;
-    auto r = vkCreateShaderModule(c->dev, &sm, nullptr, &shader);
-    if (r != VK_SUCCESS) { err = vkerr("LPN shader", r); return false; }
-    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-    ci.stage = VkPipelineShaderStageCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    ci.stage.module = shader;
-    ci.stage.pName = "main";
-    ci.layout = c->playout;
-    r = vkCreateComputePipelines(c->dev, VK_NULL_HANDLE, 1, &ci, nullptr, &c->lpn_pipe[var]);
-    vkDestroyShaderModule(c->dev, shader, nullptr);
-    if (r != VK_SUCCESS) { err = vkerr("LPN pipeline", r); return false; }
-    return true;
-}
-
-static int pick_lpn_tm_var(int64_t m) {
-    const int64_t mt = row_tiles(m);
-    int var = N_TM - 1;
-    if (mt == 1) {
-        for (int v = 0; v < N_TM; ++v) {
-            if (m <= TM_ROWS[v]) { var = v; break; }
-        }
-    }
-    return var;
-}
-
 gpu_m31_buf * gpu_m31_upload(gpu_ctx * c, const uint32_t * data, size_t count, std::string & err) {
     if (!c || !data || count == 0) {
         err = "bad Vulkan M31 upload args";
@@ -1888,14 +2013,19 @@ bool gpu_lpn_solve_and_denoise(gpu_ctx * c, gpu_weight * gw, int64_t m, int64_t 
         err = "bad Vulkan LPN solve_and_denoise args";
         return false;
     }
-    const int64_t mt = row_tiles(m), nt = n / R, kt = k / R;
+    const int64_t kt = k / R;
     const int var_mine = pick_lpn_tm_var(m);
     if (!ensure_lpn_pipe(c, var_mine, err)) return false;
+    const int tm_mine = TM_ROWS[var_mine];
+    const int64_t wg_mt = (m + tm_mine - 1) / tm_mine;
+    const int64_t wg_nt = n / LPN_TN;
 
     const bool use_rank = (rows > R) && (el != nullptr) && (er != nullptr);
     const int64_t md = use_rank ? R : ((rows + SUB - 1) / SUB * SUB);
     const int var_den = pick_lpn_tm_var(md);
     if (!ensure_lpn_pipe(c, var_den, err)) return false;
+    const int tm_den = TM_ROWS[var_den];
+    const int64_t wg_mt_den = (md + tm_den - 1) / tm_den;
 
     const size_t align = (size_t) c->ssbo_align;
     auto al = [&](size_t x) { return (x + align - 1) / align * align; };
@@ -1907,11 +2037,11 @@ bool gpu_lpn_solve_and_denoise(gpu_ctx * c, gpu_weight * gw, int64_t m, int64_t 
     const size_t b_el   = use_rank ? ((size_t) rows * R * sizeof(uint32_t)) : 16;
 
     const size_t b_c    = (size_t) rows * (size_t) n * sizeof(uint32_t);
-    const size_t b_best = (size_t) (mt * nt) * 24;
+    const size_t b_best = (size_t) (wg_mt * wg_nt) * 24;
 
     const size_t b_sp   = (size_t) rows * R * sizeof(uint32_t);
     const size_t b_u    = use_rank ? ((size_t) R * (size_t) n * sizeof(uint32_t)) : b_c;
-    const size_t b_dbst = (size_t) (row_tiles(md) * nt) * 24;
+    const size_t b_dbst = (size_t) (wg_mt_den * wg_nt) * 24;
 
     size_t in_off = 0;
     const size_t o_a1  = in_off; in_off += al(b_mk);
@@ -2010,41 +2140,29 @@ bool gpu_lpn_solve_and_denoise(gpu_ctx * c, gpu_weight * gw, int64_t m, int64_t 
     for (size_t i = 0; i < wrs.size(); ++i) wrs[i].pBufferInfo = &dbis[i];
     vkUpdateDescriptorSets(c->dev, (uint32_t) wrs.size(), wrs.data(), 0, nullptr);
 
-    // Phase 1: upload + mine
-    {
-        const uint32_t push[12] = {
-            (uint32_t) m, (uint32_t) k, (uint32_t) n, (uint32_t) rows, M31, 0u,
-            (uint32_t) (GPU_HASH | (gw->has_q ? F_Q : 0)), (uint32_t) kt,
-            (uint32_t) target, (uint32_t) (target >> 32), 0u, 0u
-        };
-        VkCommandBuffer cb = c->l_cb;
-        begin_cb(cb);
-        vkCmdResetQueryPool(cb, c->l_qpool, 0, 2);
-        VkBufferCopy cp_in{0, 0, (VkDeviceSize) in_off};
-        vkCmdCopyBuffer(cb, c->l_up.b, c->l_dev_in.b, 1, &cp_in);
-        barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->l_qpool, 0);
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->lpn_pipe[var_mine]);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->playout, 0, 1, &c->l_mine_dset[0], 0, nullptr);
-        vkCmdPushConstants(cb, c->playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES, push);
-        vkCmdDispatch(cb, (uint32_t) nt, (uint32_t) mt, 1);
-        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c->l_qpool, 1);
-        vkEndCommandBuffer(cb);
-        if (!submit(c, cb, c->l_fence, err) || !wait_fence(c, c->l_fence, err)) return false;
-        uint64_t tsv[2] = {0, 0};
-        mine_gpu_ms = 0;
-        if (vkGetQueryPoolResults(c->dev, c->l_qpool, 0, 2, sizeof(tsv), tsv, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
-            mine_gpu_ms = (double) (tsv[1] - tsv[0]) * c->ts_period_ns * 1e-6;
-        }
+    // Phase 1: upload + chunked mine
+    mine_gpu_ms = 0;
+    if (!dispatch_lpn_chunked(c, c->lpn_pipe[var_mine], c->l_mine_dset[0], c->l_cb, c->l_fence, c->l_qpool,
+                              m, k, n, rows, (uint32_t) (GPU_HASH | (gw->has_q ? F_Q : 0)), target,
+                              tm_mine, LPN_TN, c->l_up.b, c->l_dev_in.b, (VkDeviceSize) in_off, mine_gpu_ms, err)) {
+        return false;
     }
 
     // Phase 2: GPU-resident exact denoise on device-local d_c + readback of Y and best
+    denoise_gpu_ms = 0;
+    // 2a. GPU_WONLY (E_R * W or D * W) -> o_u (chunked for TDR safety)
+    if (!dispatch_lpn_chunked(c, c->lpn_pipe[var_den], c->l_mine_dset[1], c->l_cb, c->l_fence, c->l_qpool,
+                              md, k, n, use_rank ? R : rows, (uint32_t) (F_WONLY | (gw->has_q ? F_Q : 0)), 0u,
+                              tm_den, LPN_TN, VK_NULL_HANDLE, VK_NULL_HANDLE, 0, denoise_gpu_ms, err)) {
+        return false;
+    }
+    // 2b. sum_slabs, c -= S_p * F_R, c -= E_L * U (or DW), readback
     {
         VkCommandBuffer cb = c->l_cb;
         begin_cb(cb);
         vkCmdResetQueryPool(cb, c->l_qpool, 0, 2);
         vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->l_qpool, 0);
-        // 2a. sum_slabs
+        // sum_slabs
         {
             const uint32_t p[4] = {(uint32_t) (rows * R), (uint32_t) k, (uint32_t) kt, 0u};
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_lpn_dops);
@@ -2052,20 +2170,9 @@ bool gpu_lpn_solve_and_denoise(gpu_ctx * c, gpu_weight * gw, int64_t m, int64_t 
             vkCmdPushConstants(cb, c->pl_lpn_dops, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES_16, p);
             vkCmdDispatch(cb, (uint32_t) ((rows * R + 255) / 256), 1, 1);
         }
-        // 2b. GPU_WONLY (E_R * W or D * W) -> o_u
-        {
-            const uint32_t p[12] = {
-                (uint32_t) md, (uint32_t) k, (uint32_t) n, (uint32_t) (use_rank ? R : rows), M31, 0u,
-                (uint32_t) (F_WONLY | (gw->has_q ? F_Q : 0)), (uint32_t) kt, 0u, 0u, 0u, 0u
-            };
-            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->lpn_pipe[var_den]);
-            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->playout, 0, 1, &c->l_mine_dset[1], 0, nullptr);
-            vkCmdPushConstants(cb, c->playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES, p);
-            vkCmdDispatch(cb, (uint32_t) nt, (uint32_t) row_tiles(md), 1);
-        }
         barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-        // 2c. c -= S_p * F_R (mode 2)
+        // c -= S_p * F_R (mode 2)
         {
             const uint32_t p[4] = {(uint32_t) rows, (uint32_t) R, (uint32_t) n, 2u};
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_lpn_gemm);
@@ -2075,7 +2182,7 @@ bool gpu_lpn_solve_and_denoise(gpu_ctx * c, gpu_weight * gw, int64_t m, int64_t 
         }
         barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-        // 2d. c -= E_L * U (rank) or c -= DW (rows)
+        // c -= E_L * U (rank) or c -= DW (rows)
         if (use_rank) {
             const uint32_t p[4] = {(uint32_t) rows, (uint32_t) R, (uint32_t) n, 2u};
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_lpn_gemm);
@@ -2098,30 +2205,15 @@ bool gpu_lpn_solve_and_denoise(gpu_ctx * c, gpu_weight * gw, int64_t m, int64_t 
         vkEndCommandBuffer(cb);
         if (!submit(c, cb, c->l_fence, err) || !wait_fence(c, c->l_fence, err)) return false;
         uint64_t tsv[2] = {0, 0};
-        denoise_gpu_ms = 0;
         if (vkGetQueryPoolResults(c->dev, c->l_qpool, 0, 2, sizeof(tsv), tsv, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
-            denoise_gpu_ms = (double) (tsv[1] - tsv[0]) * c->ts_period_ns * 1e-6;
+            denoise_gpu_ms += (double) (tsv[1] - tsv[0]) * c->ts_period_ns * 1e-6;
         }
     }
 
     const uint8_t * down = (const uint8_t *) c->l_down.map;
     y.resize((size_t) rows * (size_t) n);
     memcpy(y.data(), down + o_c, b_c);
-    const uint32_t * gb = (const uint32_t *) (down + o_best);
-    st = mine_stats();
-    for (int64_t q = 0; q < mt * nt; ++q) {
-        const uint32_t * o = gb + 6 * q;
-        mine_stats s;
-        s.best = (uint64_t) o[0] | ((uint64_t) o[1] << 32);
-        s.winners = o[2];
-        s.subtiles = o[5];
-        s.bi = (uint16_t) (q / nt);
-        s.bj = (uint16_t) (q % nt);
-        s.bl = (uint16_t) o[3];
-        s.su = (uint8_t) (o[4] / 8);
-        s.sv = (uint8_t) (o[4] % 8);
-        st.merge(s);
-    }
+    reduce_lpn_best((const uint32_t *) (down + o_best), wg_mt, wg_nt, tm_mine, LPN_TN, st);
     return true;
 }
 

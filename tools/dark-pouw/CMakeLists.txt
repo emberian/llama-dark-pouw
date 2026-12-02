@@ -19,15 +19,30 @@ if (DPW_GPU STREQUAL "vulkan")
                 list(APPEND defs -DDPW_DOT4)
                 set(env vulkan1.3)
             endif()
-            foreach(kernel dpw_mine lpn_pouw)
-                set(out ${CMAKE_CURRENT_BINARY_DIR}/${kernel}_tm${tm}_${variant}.spv.inc)
-                add_custom_command(OUTPUT ${out}
-                    COMMAND ${Vulkan_GLSLC_EXECUTABLE} -fshader-stage=compute --target-env=${env} -O ${defs} -mfmt=num
-                            -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/${kernel}.comp
-                    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${kernel}.comp
-                    COMMENT "glslc ${kernel}.comp (TM=${tm}, ${variant})")
-                list(APPEND DPW_SPV_INCS ${out})
-            endforeach()
+            set(out ${CMAKE_CURRENT_BINARY_DIR}/dpw_mine_tm${tm}_${variant}.spv.inc)
+            add_custom_command(OUTPUT ${out}
+                COMMAND ${Vulkan_GLSLC_EXECUTABLE} -fshader-stage=compute --target-env=${env} -O ${defs} -mfmt=num
+                        -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/dpw_mine.comp
+                DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/dpw_mine.comp
+                COMMENT "glslc dpw_mine.comp (TM=${tm}, ${variant})")
+            list(APPEND DPW_SPV_INCS ${out})
+        endforeach()
+    endforeach()
+    foreach (tm 16 32 64)
+        foreach (variant dot4 scalar)
+            set(defs -DTM=${tm})
+            set(env vulkan1.2)
+            if (variant STREQUAL "dot4")
+                list(APPEND defs -DDPW_DOT4)
+                set(env vulkan1.3)
+            endif()
+            set(out ${CMAKE_CURRENT_BINARY_DIR}/lpn_pouw_tm${tm}_${variant}.spv.inc)
+            add_custom_command(OUTPUT ${out}
+                COMMAND ${Vulkan_GLSLC_EXECUTABLE} -fshader-stage=compute --target-env=${env} -O ${defs} -mfmt=num
+                        -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/lpn_pouw.comp
+                DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/lpn_pouw.comp
+                COMMENT "glslc lpn_pouw.comp (TM=${tm}, ${variant})")
+            list(APPEND DPW_SPV_INCS ${out})
         endforeach()
     endforeach()
     foreach (kernel dpw_lift lpn_m31_gemm lpn_slab_gemm)
