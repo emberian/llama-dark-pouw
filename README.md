@@ -11,6 +11,12 @@ Both `Compact-MLWE` and `LPN-PoUW` support **`Standard128`** (`DPW_SECURITY=128`
 
 ## Constructions
 
+### Split Client and Untrusted GPU Worker (`llama-dark-pouw-worker`, `DPW_WORKER_ENDPOINT`)
+`llama-dark-pouw-worker` holds only the public `PTQ1_0` GGUF weights on Metal or Vulkan and answers over one persistent binary TCP connection. With `DPW_WORKER_ENDPOINT=host:port` the hooked `llama-completion` keeps embeddings, norms, attention, KV cache, SwiGLU, the output head and all keys, and sends routed matmuls to the worker as ciphertexts. Three schemes run split: `DPW_UNMASK=stream`, `DPW_UNMASK=rlwe` and `DPW_SCHEME=lpn`. Each generates the same greedy tokens as in one process, including with a Metal client and a Vulkan worker across a LAN, and a bit flipped by the worker aborts the client before it decrypts.
+
+### Zero-Custodian StreamReinsPIRe (`DPW_UNMASK=stream`, `stream-reinspire.{h,cpp}`)
+One session key per row (`Everyday80` `n = 2048`, 54 KiB, the default for this mode; `DPW_SECURITY=128` for `Standard128`, 108 KiB), no hint stored by the worker, and an answer of packed `b*` alone, which the client checks with a private sketch before reading its secret. The worker computes the key-dependent part ahead of the queries. The matmul runs on the GPU; the packing runs on the CPU and dominates the time (seconds per layer, see below). Queries are native mod `q`, as in the `hfhss` Rust module, whose Lean states completeness and soundness of this direct relation; the C++ port is not itself verified.
+
 ### GPU-Resident Exact `M31` `LPN-PoUW` (`DPW_SCHEME=lpn` / `--scheme lpn`)
 Multiplies signed 8-bit activations against registered `PTQ1_0` weights directly over `GF(2^31 - 1)` with zero lattice rounding, zero multi-plane CRT lift, and no honest-call rekey schedule:
 - **End-to-end GPU pipeline (`dark-pouw.metal`, `lpn_*.comp`):** Keeps `L^T`, `L^T W`, `Wprobe`, and packed `PTQ1_0` weights resident in VRAM for GPU mask expansion, decoded-shared-memory sparse-parity correction, slab prep, tiled 3-limb `GL(128, M31)` mining, and rank-128 exact denoise. All 25 Vulkan SPIR-V variants (`dot4` Vulkan 1.3 + scalar Vulkan 1.2/1.3) pass `spirv-val` with **0 ACO VGPR spills** on RDNA3.5 and chunked dispatch preventing AMDGPU TDR timeouts, matching CPU `mine_lpn_cpu` bit-for-bit across Metal, MoltenVK, and AMD Radeon Strix Halo RADV.
@@ -39,6 +45,10 @@ All figures below come from `Ternary-Bonsai-2.5-27B` runs recorded in [`DARK_POU
 | Apple M2 Max Metal `LPN` (`5120×17408`, `T=16 / 512 / 2048`) | `Standard128` | **`27.6 / 694.3 / 2,762 ms`** | `6.60× / 1.85× / 1.83×` faster GPU mine than 6pl MLWE · mask `28.9 / 325 / 1,295 ms` |
 | Apple M2 Max Metal 64-layer Bonsai-27B MTP | `Everyday80` (`L=16`, 5pl, `100%` cached) | **`351.51 ms/call`** | `2,416/2,416` pass · `1.848%` `rel_err` · `11.65 GiB/custodian` |
 | Apple M2 Max `DPW_UNMASK=rlwe` (`K=5120`, 27B layer 0) | Zero-custodian RLWE + `ClientSettledSketch` | **`~0.12 ms`** (`< 0.2 ms`) thin settle | `70` calls / `14` groups / `3,136` settlements · exact greedy match |
+| Strix Halo, two processes, 27B layer 0, `DPW_UNMASK=stream` `Everyday80` | RDNA3.5 worker + CPU client | **`13.9 MiB`** `b*` down (`28.9` with `Y`,`Z`) · `26-28 s` per pass | Exact greedy match · `140` settlements · rel. error `0.026` |
+| Same, `DPW_STREAM_CHUNKS=1` | Lower precision, fewer layers | **`5.1 MiB`** down · `11.5 s` per pass | Exact greedy match on this prompt · rel. error `0.076` |
+| Same, `Standard128` | `n = 4096` | **`29.1 MiB`** down (`55.4`) · `137 s` per pass | Exact greedy match · `224` settlements · rel. error `0.037` |
+| Apple M2 Max client, RDNA3.5 worker, Wi-Fi LAN, `Everyday80` | `3.3 MiB` up / `13.9 MiB` down | `~29 s` per pass | Exact greedy match |
 | Apple M2 Max 27B GGUF `DPW_SCHEME=lpn DPW_NONLIN=1` | Sealed LPN + 3-proc nonlin | **`3,068,928` MAC-auth elems** | Exact greedy match · `0` rekeys · SiLU `max_abs_err = 0.000090` |
 
 ## Run Locally
@@ -48,11 +58,22 @@ All figures below come from `Ternary-Bonsai-2.5-27B` runs recorded in [`DARK_POU
 cmake -B build -DGGML_METAL=ON -DLLAMA_DARK_POUW=ON && cmake --build build -j8
 
 # 2. Verify CPU/GPU LPN-PoUW, Compact-MLWE, zero-custodian RLWE, and remote DPD2 TCP custodians
-build/bin/llama-dark-pouw-test --lpn-gpu && build/bin/llama-dark-pouw-test-zc && build/bin/llama-dark-pouw-test-custodian-tcp
+build/bin/llama-dark-pouw-test --lpn-gpu && build/bin/llama-dark-pouw-test-zc && build/bin/llama-dark-pouw-test-stream && build/bin/llama-dark-pouw-test-custodian-tcp
 
 # 3. Run zero-download synthetic LPN benchmark (--security 128 or 80)
 build/bin/llama-dark-pouw-bench --scheme lpn --synthetic 5120x17408,17408x5120,5120x34816 --security 128 -T 16,64 --no-cpu
 ```
+
+Split client and worker:
+
+```sh
+build/bin/llama-dark-pouw-worker --model model.gguf --host 127.0.0.1 --port 7878 &
+LLAMA_MUL_MAT_HOOK_LIB=$PWD/build/bin/libdark-pouw-hook.so DPW_UNMASK=stream DPW_WORKER_ENDPOINT=127.0.0.1:7878 DPW_LAYERS=0 \
+    build/bin/llama-completion -m model.gguf -ngl 0 --poll 0 -p "The sky is blue because" -n 6 --temp 0 -no-cnv
+tools/dark-pouw/test-split-worker-e2e.sh build model.gguf   # parity and tamper tests for all three split schemes
+```
+
+The link is neither authenticated nor encrypted: keep the worker on loopback or a private network, or forward it over SSH.
 
 When loading `libdark-pouw-hook` against a GGUF model, pass `-t 1` with `DPW_THREADS=<cores>` so `ggml` worker threads do not spin-wait against the hook's thread pool. Additional end-to-end scripts: `tools/dark-pouw/test-rlwe-e2e.sh`, `tools/dark-pouw/test-miner-blind-e2e.sh`, and `tools/dark-pouw/test-lpn-overlap-parity.sh`.
 
@@ -61,6 +82,8 @@ When loading `libdark-pouw-hook` against a GGUF model, pass `-t 1` with `DPW_THR
 | Path | Role |
 | --- | --- |
 | `dark-pouw.{h,cpp}`, `dark-pouw-hook.cpp` | Core `Compact-MLWE` / `LPN-PoUW` protocol, `libdark-pouw-hook` (`DPW_SCHEME`, `DPW_UNMASK`, `DPW_OVERLAP`) |
+| `stream-reinspire.{h,cpp}` | StreamReinsPIRe sessions, packing, and the client's pre-decrypt sketch |
+| `dpw-split.{h,cpp}`, `dark-pouw-worker.cpp` | Wire protocol, miner service (in process or as `llama-dark-pouw-worker`), GPU limb scan |
 | `zero-custodian.{h,cpp}` | Zero-custodian RLWE sessions, `K`-chunked layers, streaming hints, and `< 0.2 ms` `ClientSettledSketch` |
 | `dark-custodian-channel.{h,cpp}`, `dark-nonlin-client.{h,cpp}` | Remote `DPD2` TCP custodian transport and `DPW_NONLIN=1` `DNL2`/`MAC2` client |
 | `dark-pouw-metal.mm`, `dark-pouw.metal`, `dark-pouw-vulkan.cpp`, `*.comp` | Apple Silicon Metal and Vulkan (`dot4` + scalar) kernels for MLWE and LPN |
@@ -69,6 +92,7 @@ When loading `libdark-pouw-hook` against a GGUF model, pass `-t 1` with `DPW_THR
 ## Assumptions & Scope
 
 - **Custodian separation & transport:** By default (`DPW_CUSTODIAN_ENDPOINTS` unset), the three linear custodian roles run inside `libdark-pouw-hook`. Setting `DPW_CUSTODIAN_ENDPOINTS` moves Compact-MLWE keygen/hints/decryption (`DPD2`) off-process over a custom TurboSHAKE256 PSK channel (`dark-custodian-channel`, no external review; currently exercised against the 3-process stub custodians in `test-custodian-tcp` / `test-miner-blind-e2e.sh`, while `hfhss`'s `dark_custodiand` uses Unix sockets / X25519+AES-GCM-SIV). `DPW_SCHEME=lpn` and `DPW_UNMASK=rlwe` refuse `DPW_CUSTODIAN_ENDPOINTS`.
+- **Split worker:** the worker sees public weights, ciphertexts and session keys only. `DPW_UNMASK=stream` and `rlwe` use no custodians; the transport adds no authentication, and all integrity comes from the client's settlement. Without `DPW_WORKER_ENDPOINT`, `rlwe` and `lpn` run their miner inside the client process, and `stream` runs the same miner service in process.
 - **Routed vs. local tensors:** `libdark-pouw-hook` intercepts `PTQ1_0` linear projections (`blk.*`, `blk.64.nextn.eh_proj`, `output.weight`); F32 SSM/norm tensors run locally in the clear unless delegated via `DPW_NONLIN=1`.
 - **Hardware & scheme trade-offs:** On Apple M2 Max Metal, GPU-resident single-plane `LPN` beats 6-plane `MLWE` across `T = 16..2048`. On Strix Halo RDNA3.5 (`5120×17408`), single-plane `LPN` beats 6-plane `Standard128` `MLWE` on GPU mine at `T = 64` (`2.51×`) and combined mine+denoise through `T = 256` (`3.75×` smaller hint cache), while 6-plane `MLWE` has higher raw `dot4` mine throughput at `T >= 128`.
 - **Remotes:** `origin` points to upstream PrismML `llama.cpp`; Dark-PoUW commits publish exclusively to remote `ember` branch `dark-pouw`.

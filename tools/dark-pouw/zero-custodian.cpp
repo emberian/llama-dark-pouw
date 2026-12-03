@@ -113,7 +113,6 @@ uint64_t zc_params::mask_error_bound(size_t entries) const {
 zc_ntt::zc_ntt(int n_) : n(n_) {
     GGML_ASSERT(n >= 2 && n <= ZC_RING_N_MAX && (n & (n - 1)) == 0);
     const uint64_t exp = (Q - 1) / (2 * (uint64_t) n);
-    uint64_t psi = 0;
     for (uint64_t g = 2;; ++g) {
         const uint64_t p = pow_q(g, exp);
         if (pow_q(p, (uint64_t) n) == Q - 1) { psi = p; break; }
@@ -431,34 +430,43 @@ bool zc_derive(const zc_hint & hint, const zc_weight & w, size_t max_rows, uint3
 
 // ------------------------------------------------------------------------------------------------ miner
 
-static bool q5_product(const std::vector<int64_t> & left_c, size_t rows, const zc_weight & w, std::vector<int64_t> & y, std::vector<int32_t> & z) {
-    y.assign(rows * w.n, 0);
-    z.assign(rows * w.n, 0);
+void exact_scan_cpu(const int64_t * left, size_t rows, const zc_weight & w, std::vector<__int128> & out) {
+    out.assign(rows * w.n, 0);
     parallel_for((int64_t) rows, [&](int64_t m) {
-        std::vector<int64_t> acc((size_t) w.n, 0);
+        __int128 * acc = out.data() + (size_t) m * w.n;
         for (int64_t kk = 0; kk < w.k; ++kk) {
-            const int64_t a = left_c[(size_t) m * w.k + kk];
+            const int64_t a = left[(size_t) m * w.k + kk];
             if (!a) continue;
             const int8_t * wr = w.w.data() + (size_t) kk * w.n;
-            for (int64_t c = 0; c < w.n; ++c) acc[c] += a * (int64_t) wr[c];
-        }
-        for (int64_t c = 0; c < w.n; ++c) {
-            const int64_t yc = center_q5(reduce_q5(acc[c]));
-            y[(size_t) m * w.n + c] = yc;
-            z[(size_t) m * w.n + c] = (int32_t) ((acc[c] - yc) / (int64_t) ZC_Q5);
+            for (int64_t c = 0; c < w.n; ++c) acc[c] += (__int128) a * wr[c];
         }
     });
-    return true;
 }
 
-bool zc_respond(const zc_hint & hint, const zc_weight & w, const zc_query & q, const uint64_t * upload, size_t upload_len, zc_response & out) {
+bool zc_respond(const zc_hint & hint, const zc_weight & w, const zc_query & q, const uint64_t * upload, size_t upload_len, zc_response & out,
+                const exact_scan_fn * scan) {
     const size_t row_len = (size_t) hint.params.ct_per_row() * hint.params.ring_n;
     if (q.layer != hint.layer || q.k != w.k || q.b.size() != q.rows * (size_t) q.k || upload_len != q.rows * row_len) return false;
     for (uint64_t v : q.b) if (v >= ZC_Q5) return false;
     for (size_t i = 0; i < upload_len; ++i) if (upload[i] >= Q) return false;
     std::vector<int64_t> bc(q.b.size());
     for (size_t i = 0; i < bc.size(); ++i) bc[i] = center_q5(q.b[i]);
-    q5_product(bc, q.rows, w, out.y5, out.z);
+    std::vector<__int128> prod;
+    if (scan) {
+        if (!(*scan)(bc.data(), q.rows, prod) || prod.size() != q.rows * (size_t) w.n) return false;
+    } else {
+        exact_scan_cpu(bc.data(), q.rows, w, prod);
+    }
+    out.y5.resize(prod.size());
+    out.z.resize(prod.size());
+    parallel_for((int64_t) q.rows, [&](int64_t m) {
+        for (int64_t c = 0; c < w.n; ++c) {
+            const size_t i = (size_t) m * w.n + c;
+            const int64_t y = center_q5(reduce_q5(prod[i]));
+            out.y5[i] = y;
+            out.z[i] = (int32_t) ((prod[i] - y) / (__int128) ZC_Q5);
+        }
+    });
     out.b_star.clear();
     for (size_t m = 0; m < q.rows; ++m) {
         const auto row = hint.eval_row(upload + m * row_len);
@@ -822,9 +830,8 @@ bool zc_session::verify_and_decrypt(const zc_layer_params & lp, const zc_weight 
     return decrypt_settled(lp, resp, a_prime, out);
 }
 
-bool zc_session::verify_and_decrypt_thin(const zc_layer_params & lp, zc_client_sketch & sketch, const zc_hint & hint,
-                                         const zc_query & q, const zc_response & resp, const std::vector<uint64_t> & a_prime,
-                                         std::vector<int64_t> & out) const {
+bool zc_session::verify_thin(const zc_layer_params & lp, zc_client_sketch & sketch, const zc_hint & hint, const zc_query & q,
+                             const zc_response & resp, const std::vector<uint64_t> & a_prime, zc_verdict & out) const {
     if (hint.hint_digest != lp.hint_digest || hint.w_digest != lp.w_digest || sketch.layer_digest != lp.dig() ||
         sketch.w_digest != lp.w_digest || sketch.hint_digest != lp.hint_digest || !(lp.params == p) || lp.seed != seed ||
         lp.layer != q.layer || q.rows != rows_ || q.k != lp.k) return false;
@@ -838,7 +845,23 @@ bool zc_session::verify_and_decrypt_thin(const zc_layer_params & lp, zc_client_s
     if (!sketch.settle(lp, b_c, rows_, resp.y5, resp.z)) return false; // product relation via the sketch, no read of W or H
     if (a_prime.size() != rows_ * (size_t) p.blocks((int) lp.n_cols) * p.ring_n) return false;
     if (!zc_settle_mask(hint, rows_, up_digests, [&](size_t m, int r, uint64_t * o) { upload_poly(m, r, o); }, a_prime, resp.b_star, ctx)) return false;
-    return decrypt_settled(lp, resp, a_prime, out);
+    out.owner = this;
+    out.lp = &lp;
+    out.resp = &resp;
+    out.a_prime = &a_prime;
+    return true;
+}
+
+bool zc_session::decrypt(const zc_verdict & v, std::vector<int64_t> & out) const {
+    if (v.owner != this) return false;
+    return decrypt_settled(*v.lp, *v.resp, *v.a_prime, out);
+}
+
+bool zc_session::verify_and_decrypt_thin(const zc_layer_params & lp, zc_client_sketch & sketch, const zc_hint & hint,
+                                         const zc_query & q, const zc_response & resp, const std::vector<uint64_t> & a_prime,
+                                         std::vector<int64_t> & out) const {
+    zc_verdict v;
+    return verify_thin(lp, sketch, hint, q, resp, a_prime, v) && decrypt(v, out);
 }
 
 bool zc_session::decrypt_settled(const zc_layer_params & lp, const zc_response & resp, const std::vector<uint64_t> & a_prime,

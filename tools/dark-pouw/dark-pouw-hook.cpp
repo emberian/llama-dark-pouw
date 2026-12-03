@@ -9,6 +9,15 @@
 //                          b* = sum b^ . H^, the thin product settlement through the ClientSettledSketch (no read of
 //                          W or H online) and the public mask settlement, both before the RLWE key is read. No
 //                          custodians, no planes, no tickets (the verified product is the work)
+//   DPW_UNMASK=stream      zero-custodian StreamReinsPIRe (tools/dark-pouw/stream-reinspire.*): one ksk upload per
+//                          session (54 KiB / row at everyday80, the default here; DPW_SECURITY=128: standard128, 108 KiB),
+//                          one query per K-chunk and sibling group, an answer of b* alone, no hint kept by the miner. The
+//                          client settles every part of an answer with its own sketch before it reads s
+//   DPW_STREAM_PARAMS=n    ring degree override (INSECURE, testing only)     DPW_STREAM_CHUNKS=c  force the K-chunk count
+//   DPW_STREAM_PRESTAGE=0|1  compute H' vec(ksk) ahead of the queries and send the next session's key early (default 1)
+//   DPW_WORKER_ENDPOINT=host:port  the miner is a llama-dark-pouw-worker process: with DPW_UNMASK=stream or rlwe, or
+//                          DPW_SCHEME=lpn. This process keeps embeddings, norms, attention, nonlinearities and, unless
+//                          DPW_HEAD=1, the output head; it sends registrations of public weights, ciphertexts and keys
 //   DPW_ZC_PARAMS=d,n      zc_params override (INSECURE, testing only; default: standard128 or everyday80 by
 //                          DPW_SECURITY). The compact hint is 5 * D bytes per column and every block's NTT table is
 //                          expanded from it on demand under the DPW_ZC_EXPAND_MB budget (default 8192)
@@ -33,6 +42,7 @@
 //                          the client subtracts the three partials and rounds (single-party view of the phase)
 #include "dark-pouw.h"
 #include "dark-nonlin-client.h"
+#include "dpw-split.h"
 #include "zero-custodian.h"
 #ifdef DPW_HAVE_GPU
 #include "dark-pouw-gpu.h"
@@ -46,6 +56,7 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <deque>
 #include <cstdio>
@@ -137,6 +148,7 @@ struct zc_member {
 // l2^2 * l2sq <= msg^2 in every chunk of every member before the pad is applied.
 struct zc_win {
     uint64_t l1 = 0, l2sq = 0, msg = 0;
+    int64_t begin = 0, len = 0; // the K range the l2 bound covers (len 0: the whole row)
 };
 
 // A sibling group of hooked matmuls over one input X: every member shares K, the chunk count and the per-chunk
@@ -167,6 +179,46 @@ struct zc_call {
     std::vector<uint64_t> upload;     // rows * ct_per_row * ring_n, shared by every chunk layer
 };
 
+// ---------------------------------------------------------------- zero-custodian StreamReinsPIRe (DPW_UNMASK=stream)
+
+struct stream_member {
+    weight_entry * we = nullptr;
+    std::vector<stream_sketch> sketches; // per chunk
+};
+
+// A sibling group over one input X: one query per K-chunk serves every member.
+struct stream_group {
+    uint64_t id = 0;
+    int64_t k = 0, chunk_k = 0;
+    int chunks = 1;
+    std::vector<uint64_t> layers; // per chunk
+    std::deque<stream_member> members;
+    std::vector<const void *> wptr;
+    std::vector<std::string> names;
+    std::vector<zc_win> win; // (member, chunk)
+};
+
+// Traffic and latency of one group at the miner boundary.
+struct wire_rec {
+    uint64_t queries = 0, rows = 0;
+    double up = 0, down = 0;      // frame payload bytes of the queries and answers
+    double down_with_scan = 0;    // stream: what an answer carrying Y (5 B) and Z (3 B) beside b* would cost
+    double down_unpacked = 0;     // stream: one unpacked LWE ciphertext per output entry instead of the packed b*
+    double roundtrip_ms = 0, miner_scan_ms = 0, miner_wait_ms = 0, miner_pack_ms = 0, verify_ms = 0, decrypt_ms = 0;
+};
+
+struct stream_state {
+    stream_params p;
+    digest seed{};
+    bool seed_drawn = false, prestage = true;
+    int force_chunks = 0;
+    std::map<uint64_t, std::unique_ptr<stream_group>> groups;
+    std::unique_ptr<stream_session> cur, next;
+    uint64_t next_sid = 1, cur_sid = 0, nx_sid = 0;
+    uint64_t sessions = 0, rollovers = 0, queries = 0, settles = 0, settle_fail = 0, sk_reads = 0;
+    double ksk_bytes = 0, register_ms = 0, sketch_ms = 0, keygen_ms = 0, encrypt_ms = 0;
+};
+
 struct state {
     std::mutex mu;
     bool all_layers = true;
@@ -186,6 +238,14 @@ struct state {
     uint64_t zc_member_calls = 0, zc_sessions = 0, zc_settles = 0, zc_settle_fail = 0, zc_sk_reads = 0;
     uint64_t zc_pad_pre = 0, zc_queries = 0, zc_uploads = 0, zc_rebuilds = 0;
     double zc_pad_ms = 0, zc_apply_ms = 0, zc_mine_ms = 0, zc_settle_ms = 0, zc_setup_ms = 0;
+    // StreamReinsPIRe (DPW_UNMASK=stream) and the split miner (DPW_WORKER_ENDPOINT)
+    bool stream = false;
+    stream_state st;
+    std::string worker_endpoint, miner_backend, aborted;
+    std::unique_ptr<miner_link> link;
+    std::map<std::string, const ggml_tensor *> public_weights; // what an in-process miner may read
+    std::set<uint64_t> lpn_registered;
+    std::map<std::string, wire_rec> wire;
     // nonlinear ops through the three custodians (DPW_NONLIN=1)
     bool nonlin = false;
     int nonlin_threads = 2, nonlin_check_every = 0;
@@ -281,29 +341,11 @@ weight_entry & get_weight(const ggml_tensor * w) {
     }
     const double t0 = now_ms();
     weight_entry & e = S->weights[w->data];
-    e.w.k = w->ne[0];
-    e.w.n = w->ne[1];
-    e.w.blocks = (const uint8_t *) w->data;
-    if (S->L > 1) {
-        tern_weight_set_scales(e.w, S->L);
-    } else {
-        const int64_t nb = e.w.k / R;
-        e.w.q.assign((size_t) e.w.n * nb, 1);
-        e.w.row_scale.assign((size_t) e.w.n, 0.0f);
-        // pure ternary: mean |d| across all groups of the row, keeping sign in q[row, b]
-        parallel_for(e.w.n, [&](int64_t r) {
-            double sum = 0.0;
-            for (int64_t b = 0; b < nb; ++b) {
-                const float d = ptq1_0_scale(e.w.blocks + (size_t) (r * nb + b) * PTQ1_BLOCK_BYTES);
-                sum += std::fabs((double) d);
-                e.w.q[(size_t) (r * nb + b)] = d < 0.0f ? (int8_t) -1 : (int8_t) 1;
-            }
-            e.w.row_scale[(size_t) r] = (float) (sum / (double) nb);
-        });
-    }
-    if (S->zc) {
-        // the zero-custodian path keeps only the parsed tern weight: its own int8 operand, hints and sketches are
-        // per sibling group (zc_ensure_group); there is nothing to mine on the GPU
+    S->public_weights[w->name] = w;
+    tern_weight_from_ptq1((const uint8_t *) w->data, w->ne[0], w->ne[1], S->L, e.w);
+    if (S->zc || S->stream) {
+        // the zero-custodian paths keep only the parsed tern weight: operands, hints and sketches are per sibling
+        // group; nothing is mined in this function
         e.setup_ms = now_ms() - t0;
         S->setup_ms += e.setup_ms;
         return e;
@@ -349,6 +391,68 @@ weight_entry & get_weight(const ggml_tensor * w) {
     e.setup_ms = now_ms() - t0;
     S->setup_ms += e.setup_ms;
     return e;
+}
+
+void write_stats_locked();
+
+// An answer failed a check: record it and stop. No part of the failed answer reached a secret key.
+[[noreturn]] void abort_unsettled(const std::string & what) {
+    S->aborted = what;
+    fprintf(stderr, "dark-pouw: %s\n", what.c_str());
+    write_stats_locked();
+    GGML_ABORT("dark-pouw: %s", what.c_str());
+}
+
+// The miner: a worker process (DPW_WORKER_ENDPOINT) or, for DPW_UNMASK=stream without one, the same service in process.
+miner_link & miner() {
+    if (S->link) return *S->link;
+    if (!S->worker_endpoint.empty()) {
+        S->link = make_tcp_link(S->worker_endpoint);
+    } else {
+        miner_options opt;
+        opt.prestage = S->st.prestage;
+        gpu_ctx * g = nullptr;
+#ifdef DPW_HAVE_GPU
+        g = S->g;
+#endif
+        auto provider = [](const std::string & name, int64_t k, int64_t n) -> const uint8_t * {
+            const auto it = S->public_weights.find(name);
+            return it != S->public_weights.end() && it->second->ne[0] == k && it->second->ne[1] == n ? (const uint8_t *) it->second->data : nullptr;
+        };
+        S->link = make_local_link(std::make_unique<miner_service>(g, S->backend, provider, opt));
+    }
+    wire_out o;
+    o.u32(WIRE_VERSION);
+    const bytes r = S->link->call(MSG_HELLO, o.b);
+    wire_in in(r);
+    S->miner_backend = in.str();
+    fprintf(stderr, "dark-pouw: miner %s (%s)\n", S->worker_endpoint.empty() ? "in process" : S->worker_endpoint.c_str(), S->miner_backend.c_str());
+    return *S->link;
+}
+
+std::string group_label(const std::vector<std::string> & names) {
+    std::string s;
+    for (const auto & n : names) s += (s.empty() ? "" : "+") + (s.empty() ? n : kind_of(n.c_str()));
+    return s;
+}
+
+uint64_t lpn_wire_id(const char * name) {
+    const digest nd = ts(ds::SEED).absorb(name, strlen(name)).digest_out();
+    uint64_t id = 0;
+    memcpy(&id, nd.data(), 8);
+    return id;
+}
+
+void register_lpn_weight(const ggml_tensor * w, const weight_entry & e) {
+    group_desc d;
+    d.scheme = split_scheme::lpn;
+    d.id = lpn_wire_id(w->name);
+    d.L = (uint32_t) S->L;
+    d.layers = {0};
+    d.members = {{w->name, w->ne[0], w->ne[1], 1, {e.ptq1.root}}};
+    wire_out o;
+    d.write(o);
+    miner().call(MSG_REGISTER, o.b);
 }
 
 bool is_direct_nonlin_producer(const char * name) {
@@ -408,7 +512,8 @@ struct routed_call {
     // zero-custodian stages: the group call (shared with the siblings) and this member's per-chunk responses
     std::shared_ptr<zc_call> zcc;
     std::vector<zc_response> zresp;
-    int zc_member = -1; // index of this weight in the sibling group
+    int zc_member = -1; // index of this weight in the sibling group (zc and stream)
+    stream_group * stg = nullptr;
 };
 
 // sibling calls a group's first node computed, in node order, with the input they read
@@ -954,6 +1059,9 @@ void lpn_front(routed_call & rc) {
 void lpn_launch(routed_call & rc) {
     weight_entry & we = *rc.we;
     rc.h.sigma = S->chain;
+    if (!S->worker_endpoint.empty()) {
+        return; // the worker prepares and solves in lpn_mine_end
+    }
     gpu_ctx * g = nullptr;
     gpu_weight * gw = nullptr;
 #ifdef DPW_HAVE_GPU
@@ -978,12 +1086,60 @@ void lpn_launch(routed_call & rc) {
 #endif
 }
 
+// LPN 4 at a worker: the masked operand and the header go out, Y and the ticket statistics come back.
+void lpn_remote_solve(routed_call & rc) {
+    weight_entry & we = *rc.we;
+    if (S->lpn_registered.insert(lpn_wire_id(rc.wt->name)).second) register_lpn_weight(rc.wt, we);
+    wire_out o;
+    o.u64(lpn_wire_id(rc.wt->name));
+    o.dig(rc.h.sigma);
+    o.u64(rc.h.eta);
+    o.dig(rc.h.root);
+    o.u64((uint64_t) rc.T);
+    o.u64((uint64_t) rc.ljob.m);
+    o.u64(UINT64_MAX >> S->target_bits);
+    o.raw(rc.ljob.a.data(), rc.ljob.a.size() * 4);
+    const double t0 = now_ms();
+    const bytes r = miner().call(MSG_LPN_QUERY, o.b);
+    const double rtt = now_ms() - t0;
+    wire_in in(r);
+    const double miner_ms = in.f64();
+    rc.lres.kernel_ms = in.f64();
+    rc.lres.denoise_ms = in.f64();
+    rc.lres.mine_ms = rc.lres.kernel_ms;
+    rc.lres.stats.subtiles = in.u64();
+    rc.lres.stats.best = in.u64();
+    rc.lres.stats.winners = in.u64();
+    uint32_t at[5] = {};
+    in.raw(at, sizeof(at));
+    rc.lres.stats.bi = (uint16_t) at[0];
+    rc.lres.stats.bl = (uint16_t) at[1];
+    rc.lres.stats.bj = (uint16_t) at[2];
+    rc.lres.stats.su = (uint8_t) at[3];
+    rc.lres.stats.sv = (uint8_t) at[4];
+    const uint64_t len = in.u64();
+    if (!in.ok || len != (uint64_t) (rc.T * we.w.n) || in.left != len * 4) abort_unsettled(std::string("malformed LPN answer for ") + rc.wt->name);
+    rc.lres.y.resize(len);
+    in.raw(rc.lres.y.data(), len * 4);
+    rc.ms.mine = rtt;
+    rc.ms.denoise = 0;
+    wire_rec & w = S->wire[rc.wt->name];
+    ++w.queries;
+    w.rows += (uint64_t) rc.T;
+    w.up += (double) o.b.size();
+    w.down += (double) r.size();
+    w.roundtrip_ms += rtt;
+    w.miner_scan_ms += miner_ms;
+}
+
 // LPN 4b: wait for the in-flight solve (or run the whole solve now), then fold the call's ticket into the chain the next
 // call's header takes. The fold needs only sigma, root and the best ticket, so it runs before the settlement without
 // changing the value a serial run produces.
 void lpn_mine_end(routed_call & rc) {
     weight_entry & we = *rc.we;
-    if (rc.lpn_flight) {
+    if (!S->worker_endpoint.empty()) {
+        lpn_remote_solve(rc);
+    } else if (rc.lpn_flight) {
         rc.lpn_flight = false;
         std::string err;
 #ifdef DPW_HAVE_GPU
@@ -1025,14 +1181,14 @@ void lpn_settle(routed_call & rc) {
         ++S->tile_verifies;
         if (!lpn_verify(rc.h, rc.ljob.m, we.ptq1, proof, rc.lres.stats.winners ? target : UINT64_MAX)) {
             ++S->tile_fail;
-            GGML_ABORT("dark-pouw: LPN tile rejected on %s", rc.wt->name);
+            abort_unsettled(std::string("LPN tile rejected on ") + rc.wt->name);
         }
         S->tile_verify_ms += now_ms() - t0;
     }
     ++S->settles;
     if (!we.lpn->settle(std::move(rc.lbatch), rc.lres.y, S->nonlin ? &rc.sh : nullptr, rc.seal_only ? nullptr : &rc.z)) {
         ++S->settle_fail;
-        GGML_ABORT("dark-pouw: LPN product rejected on %s", rc.wt->name);
+        abort_unsettled(std::string("LPN product rejected before unmasking on ") + rc.wt->name);
     }
     rc.ms.settle = now_ms() - t0;
 }
@@ -1067,20 +1223,6 @@ uint64_t zc_chunk_layer(uint64_t group, int chunk) {
     uint64_t id = 0;
     for (int i = 0; i < 8; ++i) id |= (uint64_t) d[i] << (8 * i);
     return id;
-}
-
-// Split the decoded int8 weight into `chunks` consecutive K-chunks.
-static void zc_split_weight(const std::vector<int8_t> & full, int64_t k, int64_t n, int chunks, std::vector<zc_weight> & out) {
-    const int64_t ck = k / chunks;
-    out.assign((size_t) chunks, zc_weight{});
-    for (int c = 0; c < chunks; ++c) {
-        out[(size_t) c].k = ck;
-        out[(size_t) c].n = n;
-        out[(size_t) c].w.resize((size_t) (ck * n));
-        parallel_for(k, [&](int64_t kk) {
-            if (kk / ck == c) memcpy(&out[(size_t) c].w[(size_t) (kk % ck) * n], &full[(size_t) kk * n], (size_t) n);
-        });
-    }
 }
 
 // Derive every (member, chunk) with its chunk's common Delta and rebuild the sketches (the layer digest covers
@@ -1161,25 +1303,13 @@ zc_group & zc_ensure_group(const std::vector<const ggml_tensor *> & ws, size_t r
         g->wptr.push_back(ws[i]->data);
         g->names.push_back(ws[i]->name);
         const double t0 = now_ms();
-        // the miner's int8 operand: trit * q of every PTQ1_0 block, transposed to K x N row-major
-        std::vector<int8_t> nt;
-        tern_weight_decode_all(m.we->w, nt);
-        std::vector<int8_t> full((size_t) (m.we->w.k * m.we->w.n));
-        parallel_for(m.we->w.n, [&](int64_t c) {
-            for (int64_t kk = 0; kk < m.we->w.k; ++kk) full[(size_t) kk * m.we->w.n + c] = nt[(size_t) c * m.we->w.k + kk];
-        });
-        std::vector<int8_t>().swap(nt);
+        // the miner's int8 operand: trit * q of every PTQ1_0 block, K x N row-major
+        const std::vector<int8_t> full = tern_weight_kn(m.we->w);
         bool ok = false;
         for (m.gain = 1; m.gain <= 256 && !ok; m.gain <<= 1) {
-            if (m.gain > 1) {
-                const double inv = 1.0 / (double) m.gain;
-                parallel_for((int64_t) full.size(), [&](int64_t idx) {
-                    full[(size_t) idx] = (int8_t) std::lround((double) full[(size_t) idx] * inv);
-                });
-            }
             for (int chunks = 1; chunks <= max_chunks && !ok; chunks <<= 1) {
                 if (g->k % chunks != 0) continue;
-                zc_split_weight(full, m.we->w.k, m.we->w.n, chunks, m.w);
+                split_weight(full, m.we->w.k, m.we->w.n, chunks, m.gain, m.w);
                 m.chunks = chunks;
                 m.layer.assign((size_t) chunks, 0);
                 for (int c = 0; c < chunks; ++c) m.layer[(size_t) c] = zc_chunk_layer(id, c);
@@ -1216,10 +1346,7 @@ zc_group & zc_ensure_group(const std::vector<const ggml_tensor *> & ws, size_t r
     for (size_t i = 0; i < g->members.size(); ++i) {
         zc_member & m = g->members[i];
         if (m.chunks == g->chunks) continue;
-        std::vector<int8_t> full;
-        full.reserve((size_t) (m.we->w.k * m.we->w.n));
-        for (int c = 0; c < m.chunks; ++c) full.insert(full.end(), m.w[(size_t) c].w.begin(), m.w[(size_t) c].w.end());
-        zc_split_weight(full, m.we->w.k, m.we->w.n, g->chunks, m.w);
+        split_weight(tern_weight_kn(m.we->w), m.we->w.k, m.we->w.n, g->chunks, m.gain, m.w);
         m.chunks = g->chunks;
         m.layer.assign((size_t) g->chunks, 0);
         m.hints.clear();
@@ -1235,6 +1362,26 @@ zc_group & zc_ensure_group(const std::vector<const ggml_tensor *> & ws, size_t r
     zc_group & ref = *g;
     S->zc_groups.emplace(id, std::move(g));
     zc_derive_group(ref, rows); // derives each (member, chunk) with the chunk's common Delta and builds the sketches
+    if (!S->worker_endpoint.empty()) {
+        group_desc d;
+        d.scheme = split_scheme::zc;
+        d.id = ref.id;
+        d.L = (uint32_t) S->L;
+        d.seed = S->zc_seed;
+        d.n = (uint32_t) ref.params.ring_n;
+        d.d = (uint32_t) ref.params.d;
+        d.production = ref.params.production;
+        d.layers = ref.members[0].layer;
+        for (size_t i = 0; i < ref.members.size(); ++i) {
+            const zc_member & m = ref.members[i];
+            member_desc md{ref.names[i], ref.k, m.we->w.n, (uint32_t) m.gain, {}};
+            for (const zc_weight & w : m.w) md.chunk_digests.push_back(w.w_digest());
+            d.members.push_back(std::move(md));
+        }
+        wire_out o;
+        d.write(o);
+        miner().call(MSG_REGISTER, o.b);
+    }
     for (size_t i = 0; i < ref.members.size(); ++i) {
         const zc_member & m = ref.members[i];
         fprintf(stderr, "dark-pouw: zc group %llu member %s: chunks=%d gain=%d delta_bits<=%u K=%lld N=%lld (rows<=%zu)\n",
@@ -1309,35 +1456,95 @@ void zc_respond(routed_call & rc) {
     ++S->zc_member_calls;
 }
 
-// The settlement stage per member: per chunk the product through the ClientSettledSketch (no read of W or H) and
-// the public mask settlement, both before the RLWE key is read; the chunk products sum to the full row product.
-void zc_settle(routed_call & rc) {
-    zc_call & c = *rc.zcc;
-    zc_member & m = c.grp->members[rc.zc_member];
-    const uint64_t sk_before = c.sess->sk_decryptions();
+// The miner stage at a worker: one query per group-call carries every chunk's B and the upload.
+void zc_remote_respond(std::vector<std::unique_ptr<routed_call>> & g) {
+    zc_call & c = *g[0]->zcc;
+    zc_group & grp = *c.grp;
+    const size_t T = (size_t) g[0]->T;
+    wire_out o;
+    o.u64(grp.id);
+    o.u32((uint32_t) T);
+    for (const zc_query & q : c.q) o.packed(q.b.data(), q.b.size(), 40);
+    o.packed(c.upload.data(), c.upload.size(), 61);
     const double t0 = now_ms();
-    rc.z.assign((size_t) rc.T * m.we->w.n, 0);
-    for (int chunk = 0; chunk < m.chunks; ++chunk) {
-        const std::vector<uint64_t> a_prime = zc_public_mask(m.hints[(size_t) chunk], (size_t) rc.T);
-        std::vector<int64_t> part;
-        const bool ok = c.sess->verify_and_decrypt_thin(m.lps[(size_t) chunk], m.sketches[(size_t) chunk],
-                                                        m.hints[(size_t) chunk], c.q[(size_t) chunk], rc.zresp[(size_t) chunk],
-                                                        a_prime, part);
-        S->zc_settles += 2; // the sketch product settlement and the public mask settlement
-        if (!ok) {
-            S->zc_settle_fail += 2;
-            GGML_ABORT("dark-pouw: zero-custodian settlement failed on %s chunk %d (call %llu) before the RLWE key was read",
-                       rc.wt->name, chunk, (unsigned long long) rc.call);
+    const bytes r = miner().call(MSG_ZC_QUERY, o.b);
+    const double rtt = now_ms() - t0;
+    wire_in in(r);
+    const double miner_ms = in.f64();
+    for (auto & rc : g) {
+        zc_member & m = grp.members[(size_t) rc->zc_member];
+        const size_t n = (size_t) m.we->w.n, bs = T * (size_t) grp.params.blocks((int) n) * grp.params.ring_n;
+        rc->zresp.assign((size_t) m.chunks, zc_response{});
+        for (zc_response & resp : rc->zresp) {
+            std::vector<uint64_t> y(T * n), z(T * n);
+            resp.b_star.resize(bs);
+            if (!in.packed(y.data(), y.size(), 40) || !in.packed(z.data(), z.size(), 32) || !in.packed(resp.b_star.data(), bs, 61)) {
+                abort_unsettled(std::string("truncated zc answer for ") + rc->wt->name);
+            }
+            resp.y5.resize(y.size());
+            resp.z.resize(z.size());
+            for (size_t i = 0; i < y.size(); ++i) resp.y5[i] = sign_extend(y[i], 40);
+            for (size_t i = 0; i < z.size(); ++i) resp.z[i] = (int32_t) (uint32_t) z[i];
         }
-        for (size_t i = 0; i < part.size(); ++i) rc.z[i] += part[i];
+        rc->ms.mine = rtt / (double) g.size();
+        ++S->zc_member_calls;
     }
-    const double dt = now_ms() - t0;
-    rc.ms.settle = dt;
-    S->zc_settle_ms += dt;
-    S->zc_sk_reads += c.sess->sk_decryptions() - sk_before; // +chunks, and only after each chunk's settlements
-    if (m.gain > 1) {
-        for (int64_t & v : rc.z) v *= m.gain; // exact: the public rescale divides by the same power of two
+    S->zc_mine_ms += miner_ms;
+    wire_rec & w = S->wire[group_label(grp.names)];
+    ++w.queries;
+    w.rows += T;
+    w.up += (double) o.b.size();
+    w.down += (double) r.size();
+    w.roundtrip_ms += rtt;
+    w.miner_scan_ms += miner_ms;
+}
+
+// The settlement stage of a group-call: for every (member, chunk) the product through the ClientSettledSketch (no read
+// of W or H) and the public mask settlement; only after all of them passed is the RLWE key read. The chunk products sum
+// to the full row product.
+void zc_settle(std::vector<std::unique_ptr<routed_call>> & g) {
+    zc_call & c = *g[0]->zcc;
+    const uint64_t sk_before = c.sess->sk_decryptions();
+    std::deque<std::vector<uint64_t>> a_prime;
+    std::vector<zc_verdict> ok;
+    for (auto & rcp : g) {
+        routed_call & rc = *rcp;
+        zc_member & m = c.grp->members[(size_t) rc.zc_member];
+        const double t0 = now_ms();
+        for (int chunk = 0; chunk < m.chunks; ++chunk) {
+            a_prime.push_back(zc_public_mask(m.hints[(size_t) chunk], (size_t) rc.T));
+            ok.emplace_back();
+            S->zc_settles += 2; // the sketch product settlement and the public mask settlement
+            if (!c.sess->verify_thin(m.lps[(size_t) chunk], m.sketches[(size_t) chunk], m.hints[(size_t) chunk], c.q[(size_t) chunk],
+                                     rc.zresp[(size_t) chunk], a_prime.back(), ok.back())) {
+                S->zc_settle_fail += 2;
+                abort_unsettled("zero-custodian settlement failed on " + std::string(rc.wt->name) + " chunk " + std::to_string(chunk) +
+                                " (call " + std::to_string(rc.call) + ") before the RLWE key was read: zc_sk_reads on this query = " +
+                                std::to_string(c.sess->sk_decryptions() - sk_before) + ", total = " + std::to_string(S->zc_sk_reads));
+            }
+        }
+        rc.ms.settle = now_ms() - t0;
+        S->zc_settle_ms += rc.ms.settle;
     }
+    size_t v = 0;
+    for (auto & rcp : g) {
+        routed_call & rc = *rcp;
+        zc_member & m = c.grp->members[(size_t) rc.zc_member];
+        const double t0 = now_ms();
+        rc.z.assign((size_t) rc.T * m.we->w.n, 0);
+        for (int chunk = 0; chunk < m.chunks; ++chunk) {
+            std::vector<int64_t> part;
+            GGML_ASSERT(c.sess->decrypt(ok[v++], part));
+            for (size_t i = 0; i < part.size(); ++i) rc.z[i] += part[i];
+        }
+        if (m.gain > 1) {
+            for (int64_t & x : rc.z) x *= m.gain; // the public rescale divides by the same power of two
+        }
+        const double dt = now_ms() - t0;
+        rc.ms.settle += dt;
+        S->zc_settle_ms += dt;
+    }
+    S->zc_sk_reads += c.sess->sk_decryptions() - sk_before; // +chunks per member, only after the whole group settled
 }
 
 void zc_run_group(std::vector<std::unique_ptr<routed_call>> & g) {
@@ -1349,10 +1556,255 @@ void zc_run_group(std::vector<std::unique_ptr<routed_call>> & g) {
         g[i]->sx = g[0]->sx;
     }
     zc_front(*g[0], g);
-    for (size_t i = 0; i < n; ++i) zc_respond(*g[i]);
-    for (size_t i = 0; i < n; ++i) {
-        zc_settle(*g[i]);
-        call_output(*g[i]);
+    if (S->worker_endpoint.empty()) {
+        for (size_t i = 0; i < n; ++i) zc_respond(*g[i]);
+    } else {
+        zc_remote_respond(g);
+    }
+    zc_settle(g);
+    for (size_t i = 0; i < n; ++i) call_output(*g[i]);
+}
+
+// ---------------------------------------------------------------- StreamReinsPIRe stages
+
+constexpr size_t STREAM_MAX_ROWS = 4096;
+
+stream_group & stream_ensure_group(const std::vector<const ggml_tensor *> & ws) {
+    stream_state & st = S->st;
+    const uint64_t id = zc_group_id_of(ws);
+    const auto it = st.groups.find(id);
+    if (it != st.groups.end()) return *it->second;
+    if (!st.seed_drawn) {
+        st.seed = draw("stream/seed", 0);
+        st.seed_drawn = true;
+    }
+    auto g = std::make_unique<stream_group>();
+    g->id = id;
+    g->k = ws[0]->ne[0];
+    GGML_ASSERT(g->k % R == 0);
+    std::vector<std::vector<int8_t>> full;
+    for (const ggml_tensor * w : ws) {
+        stream_member & m = g->members.emplace_back();
+        m.we = &get_weight(w);
+        g->wptr.push_back(w->data);
+        g->names.push_back(w->name);
+        full.push_back(tern_weight_kn(m.we->w));
+    }
+    // The fewest K-chunks whose window admits |x| = 127 on a row whose RMS is an eighth of its maximum; the quantizer
+    // lowers the sup of the rows that need it.
+    std::vector<std::vector<zc_weight>> parts(ws.size());
+    std::vector<uint32_t> bits;
+    auto layer_of_chunk = [&](int c) { return zc_chunk_layer(id, c); };
+    for (int chunks = 1; chunks <= 64 && (chunks == 1 || (g->k % chunks == 0 && (g->k / chunks) % R == 0)); chunks <<= 1) {
+        if (st.force_chunks > 0 && chunks != st.force_chunks) continue;
+        g->chunks = chunks;
+        g->chunk_k = g->k / chunks;
+        for (size_t i = 0; i < ws.size(); ++i) split_weight(full[i], g->k, ws[i]->ne[1], chunks, 1, parts[i]);
+        bool roomy = true;
+        bits.assign((size_t) chunks, 4);
+        for (int c = 0; c < chunks; ++c) {
+            std::vector<stream_layer> lp(ws.size());
+            for (size_t i = 0; i < ws.size(); ++i) {
+                if (!stream_derive(st.p, st.seed, layer_of_chunk(c), parts[i][c], STREAM_MAX_ROWS, 4, lp[i])) {
+                    GGML_ABORT("dark-pouw: no Delta holds the stream noise for %s", ws[i]->name);
+                }
+                bits[c] = std::max(bits[c], lp[i].delta_bits);
+            }
+            for (size_t i = 0; i < ws.size(); ++i) {
+                GGML_ASSERT(stream_derive(st.p, st.seed, layer_of_chunk(c), parts[i][c], STREAM_MAX_ROWS, bits[c], lp[i]));
+                roomy &= 127.0 * std::sqrt((double) g->chunk_k / 64.0 * (double) lp[i].col_l2sq_max) <= (double) lp[i].msg_abs_max;
+            }
+        }
+        if (roomy) break;
+    }
+    GGML_ASSERT(!bits.empty() && "dark-pouw: DPW_STREAM_CHUNKS does not divide this K into 128-column chunks");
+    for (int c = 0; c < g->chunks; ++c) g->layers.push_back(layer_of_chunk(c));
+
+    group_desc d;
+    d.scheme = split_scheme::stream;
+    d.id = id;
+    d.L = (uint32_t) S->L;
+    d.seed = st.seed;
+    d.n = (uint32_t) st.p.n;
+    d.z_bits = (uint32_t) st.p.z_bits;
+    d.ell = (uint32_t) st.p.ell;
+    d.production = st.p.production;
+    d.layers = g->layers;
+    for (size_t i = 0; i < ws.size(); ++i) {
+        member_desc md{ws[i]->name, g->k, ws[i]->ne[1], 1, {}};
+        for (const zc_weight & w : parts[i]) md.chunk_digests.push_back(w.w_digest());
+        d.members.push_back(std::move(md));
+    }
+    miner_link & link = miner();
+    double t0 = now_ms();
+    wire_out o;
+    d.write(o);
+    link.call(MSG_REGISTER, o.b);
+    st.register_ms += now_ms() - t0;
+
+    t0 = now_ms();
+    std::vector<stream_sketch_job> jobs;
+    for (size_t i = 0; i < ws.size(); ++i) {
+        stream_member & m = g->members[i];
+        m.sketches.resize((size_t) g->chunks);
+        for (int c = 0; c < g->chunks; ++c) {
+            GGML_ASSERT(stream_derive(st.p, st.seed, g->layers[c], parts[i][c], STREAM_MAX_ROWS, bits[c], m.sketches[c].lp));
+            const stream_layer & lp = m.sketches[c].lp;
+            g->win.push_back({lp.col_l1_max, lp.col_l2sq_max, (uint64_t) lp.msg_abs_max, c * g->chunk_k, g->chunk_k});
+            jobs.push_back({&parts[i][c], &m.sketches[c]});
+        }
+    }
+    stream_sketch_build(draw("stream/sketch", id), jobs);
+    const double dt = now_ms() - t0;
+    st.sketch_ms += dt;
+    for (size_t i = 0; i < ws.size(); ++i) {
+        fprintf(stderr, "dark-pouw: stream group %s member %s: chunks=%d delta_bits<=%u K=%lld N=%lld blocks=%d (group sketch %.0f ms)\n",
+                group_label(g->names).c_str(), ws[i]->name, g->chunks, *std::max_element(bits.begin(), bits.end()), (long long) g->k,
+                (long long) ws[i]->ne[1], st.p.blocks(ws[i]->ne[1]), dt);
+    }
+    stream_group & ref = *g;
+    st.groups.emplace(id, std::move(g));
+    return ref;
+}
+
+bool stream_usable(const stream_session * s, const stream_group & g, size_t rows) {
+    if (!s || s->rows() < rows) return false;
+    for (uint64_t l : g.layers) {
+        if (!s->can_use(l, g.chunk_k)) return false;
+    }
+    return true;
+}
+
+// A new session: its key goes to the miner at once, before any activation that will use it exists.
+std::unique_ptr<stream_session> stream_new_session(size_t rows, uint64_t & sid) {
+    stream_state & st = S->st;
+    sid = st.next_sid++;
+    const double t0 = now_ms();
+    auto s = std::make_unique<stream_session>(st.p, st.seed, rows, draw("stream/session", sid));
+    wire_out o;
+    o.u64(sid);
+    o.u32((uint32_t) st.p.n);
+    o.u32((uint32_t) st.p.z_bits);
+    o.u32((uint32_t) st.p.ell);
+    o.u8(st.p.production ? 1 : 0);
+    o.dig(st.seed);
+    o.u32((uint32_t) rows);
+    for (size_t t = 0; t < rows; ++t) o.packed(s->upload(t).data(), s->upload(t).size(), STREAM_Q_BITS);
+    miner().post(MSG_SESSION, o.b);
+    st.keygen_ms += now_ms() - t0;
+    st.ksk_bytes += (double) rows * (double) st.p.upload_bytes_per_row();
+    ++st.sessions;
+    return s;
+}
+
+void stream_run_group(std::vector<std::unique_ptr<routed_call>> & g) {
+    stream_state & st = S->st;
+    stream_group & grp = *g[0]->stg;
+    for (auto & rc : g) rc->call = S->calls++;
+    call_front(*g[0]);
+    for (size_t i = 1; i < g.size(); ++i) {
+        g[i]->xi = g[0]->xi;
+        g[i]->sx = g[0]->sx;
+    }
+    const size_t T = (size_t) g[0]->T;
+    GGML_ASSERT(T <= STREAM_MAX_ROWS && "dark-pouw: more rows in one call than the stream layers are derived for");
+    if (!stream_usable(st.cur.get(), grp, T)) {
+        if (st.cur) ++st.rollovers;
+        if (stream_usable(st.next.get(), grp, T)) {
+            st.cur = std::move(st.next);
+            st.cur_sid = st.nx_sid;
+        } else {
+            st.next.reset();
+            st.cur = stream_new_session(T, st.cur_sid);
+        }
+    }
+
+    double t0 = now_ms();
+    std::vector<std::vector<uint64_t>> b((size_t) grp.chunks);
+    std::vector<int8_t> xc(T * (size_t) grp.chunk_k);
+    for (int c = 0; c < grp.chunks; ++c) {
+        for (size_t t = 0; t < T; ++t) {
+            for (int64_t q = 0; q < grp.chunk_k; ++q) xc[t * grp.chunk_k + q] = (int8_t) g[0]->xi[t * grp.k + c * grp.chunk_k + q];
+        }
+        // members share the layer id and Delta of a chunk; the quantizer enforced every member's window
+        if (!st.cur->encrypt(grp.members[0].sketches[c].lp, xc.data(), T, b[c])) {
+            GGML_ABORT("dark-pouw: stream activation of %s chunk %d refused (window or layer reuse)", grp.names[0].c_str(), c);
+        }
+    }
+    const double enc_ms = now_ms() - t0;
+    st.encrypt_ms += enc_ms;
+
+    wire_out o;
+    o.u64(st.cur_sid);
+    o.u64(grp.id);
+    o.u32((uint32_t) T);
+    for (const auto & bc : b) o.packed(bc.data(), bc.size(), STREAM_Q_BITS);
+    t0 = now_ms();
+    const bytes r = miner().call(MSG_STREAM_QUERY, o.b);
+    const double rtt = now_ms() - t0;
+    wire_in in(r);
+    const double scan_ms = in.f64(), wait_ms = in.f64(), pack_ms = in.f64();
+    const uint64_t query = ++st.queries;
+
+    // every (member, chunk) of the answer is verified before the secret is read for any of them
+    const uint64_t sk_before = st.cur->sk_reads();
+    std::vector<stream_settled> settled(g.size() * (size_t) grp.chunks);
+    t0 = now_ms();
+    wire_rec & w = S->wire[group_label(grp.names)];
+    for (size_t i = 0; i < g.size(); ++i) {
+        stream_member & m = grp.members[(size_t) g[i]->zc_member];
+        const int64_t n = m.we->w.n;
+        const size_t len = T * (size_t) st.p.blocks(n) * st.p.n;
+        for (int c = 0; c < grp.chunks; ++c) {
+            std::vector<uint64_t> bs(len);
+            if (!in.packed(bs.data(), len, STREAM_Q_BITS)) abort_unsettled("truncated stream answer for " + grp.names[i]);
+            ++st.settles;
+            if (!st.cur->verify(m.sketches[c], b[c], T, std::move(bs), settled[i * grp.chunks + c])) {
+                ++st.settle_fail;
+                abort_unsettled("stream settlement failed on " + std::string(g[i]->wt->name) + " chunk " + std::to_string(c) + " (query " +
+                                std::to_string(query) + ") before the secret key was read: zc_sk_reads on this query = " +
+                                std::to_string(st.cur->sk_reads() - sk_before) + ", total = " + std::to_string(st.sk_reads));
+            }
+        }
+        const double bstar = (double) T * grp.chunks * (double) st.p.response_row_bytes(n);
+        w.down_with_scan += bstar + 8.0 * T * grp.chunks * n;
+        w.down_unpacked += (double) T * grp.chunks * n * (st.p.n + 1) * STREAM_Q_BITS / 8.0;
+    }
+    if (in.left != 0) abort_unsettled("trailing bytes in a stream answer");
+    const double verify_ms = now_ms() - t0;
+    t0 = now_ms();
+    for (size_t i = 0; i < g.size(); ++i) {
+        routed_call & rc = *g[i];
+        rc.z.assign(T * (size_t) rc.we->w.n, 0);
+        for (int c = 0; c < grp.chunks; ++c) {
+            std::vector<int64_t> part;
+            st.cur->decrypt(settled[i * grp.chunks + c], part);
+            for (size_t j = 0; j < part.size(); ++j) rc.z[j] += part[j];
+        }
+    }
+    const double dec_ms = now_ms() - t0;
+    st.sk_reads += st.cur->sk_reads() - sk_before;
+    ++w.queries;
+    w.rows += T;
+    w.up += (double) o.b.size();
+    w.down += (double) r.size();
+    w.roundtrip_ms += rtt;
+    w.miner_scan_ms += scan_ms;
+    w.miner_wait_ms += wait_ms;
+    w.miner_pack_ms += pack_ms;
+    w.verify_ms += verify_ms;
+    w.decrypt_ms += dec_ms;
+    g[0]->ms.enc = enc_ms;
+    g[0]->ms.mine = rtt;
+    g[0]->ms.settle = verify_ms;
+    g[0]->ms.combine = dec_ms;
+    for (auto & rc : g) call_output(*rc);
+
+    // once a pass has used every known group, send the key of the next one (one row: the decoding case)
+    if (st.prestage && st.rollovers > 0 && !st.next) {
+        bool done = true;
+        for (const auto & kv : st.groups) done &= !stream_usable(st.cur.get(), *kv.second, 1);
+        if (done) st.next = stream_new_session(1, st.nx_sid);
     }
 }
 
@@ -1370,7 +1822,7 @@ void call_front(routed_call & rc) {
     std::vector<float> & sx = rc.sx;
     xi.resize((size_t) (T * K));
     sx.resize((size_t) T);
-    const zc_group * zgrp = S->zc ? rc.zcc->grp : nullptr;
+    const std::vector<zc_win> * wins = S->zc ? &rc.zcc->grp->win : S->stream ? &rc.stg->win : nullptr;
     for (int64_t t = 0; t < T; ++t) {
         float amax = 0.0f;
         double l2sq_f = 0.0;
@@ -1378,19 +1830,30 @@ void call_front(routed_call & rc) {
             amax = std::max(amax, std::fabs(x[t * K + q]));
             l2sq_f += (double) x[t * K + q] * (double) x[t * K + q];
         }
-        if (zgrp) {
+        if (wins) {
             // scale to the tightest window of the group: every (member, chunk) layer must admit the row (sup * l1
             // and the Cauchy-Schwarz l2 bound), so the integer row passes apply_pad's exact check
             const double rho2 = amax > 0.0f ? l2sq_f / ((double) amax * (double) amax) : 1.0;
             int64_t sup = 127;
-            for (const zc_win & w : zgrp->win) {
+            for (const zc_win & w : *wins) {
+                double r2 = rho2;
+                if (w.len > 0 && amax > 0.0f) {
+                    double part = 0.0;
+                    for (int64_t q = w.begin; q < w.begin + w.len; ++q) part += (double) x[t * K + q] * (double) x[t * K + q];
+                    r2 = part / ((double) amax * (double) amax);
+                }
+                // a row inside either bound is admitted: sup * l1, or sup * sqrt(r2 * l2sq)
+                int64_t by_l1 = sup, by_l2 = sup;
                 if (w.l1 > 0 && (__int128) sup * (__int128) w.l1 > (__int128) w.msg) {
-                    sup = std::min(sup, (int64_t) ((__int128) w.msg / (__int128) w.l1));
+                    by_l1 = (int64_t) ((__int128) w.msg / (__int128) w.l1);
                 }
-                const double l2b = std::sqrt(rho2 * (double) w.l2sq);
-                if (w.l2sq > 0 && (double) sup * l2b > (double) w.msg) {
-                    sup = std::min(sup, (int64_t) ((double) w.msg / l2b));
+                const double l2b = std::sqrt(r2 * (double) w.l2sq);
+                // stream rows may rest on this bound alone, so it leaves room for the rounding of every entry
+                const double round_room = S->stream ? 0.5 * std::sqrt((double) w.len * (double) w.l2sq) : 0.0;
+                if (w.l2sq > 0 && (double) sup * l2b + round_room > (double) w.msg) {
+                    by_l2 = std::max<int64_t>(0, (int64_t) (((double) w.msg - round_room) / l2b));
                 }
+                sup = std::min(sup, S->stream ? std::max(by_l1, by_l2) : std::min(by_l1, by_l2));
             }
             sup = std::max<int64_t>(sup, 1);
             sx[t] = amax > 0.0f ? amax / (float) sup : 1.0f;
@@ -1415,8 +1878,8 @@ void call_front(routed_call & rc) {
     }
     rc.ms.quant = now_ms() - t0;
     rc.seal_only = S->nonlin && S->combine_3pc && is_direct_nonlin_producer(rc.wt->name);
-    if (S->lpn || S->zc) {
-        return; // the LPN front runs after the leader's solve; the zc front runs in zc_run_group
+    if (S->lpn || S->zc || S->stream) {
+        return; // the LPN front runs after the leader's solve; the zero-custodian fronts run in their group functions
     }
     rc.jb_seed_a = draw("cmlwe/seed_a", rc.call);
     mlwe_encrypt(rc);
@@ -1474,7 +1937,11 @@ void call_output(routed_call & rc) {
     const cipher_params & cp = rc.we->cp;
     const double ops = 2.0 * (double) T * K * N;
     for (bucket * b : {&S->by_t[T], &S->by_kind[kind_of(rc.wt->name)]}) {
-        if (S->zc) {
+        if (S->stream) {
+            const stream_group & sg = *rc.stg;
+            b->bytes_to_miner += rc.zc_member == 0 ? (double) T * K * STREAM_Q_BITS / 8.0 : 0.0;
+            b->bytes_from_miner += (double) T * sg.chunks * (double) S->st.p.response_row_bytes(N);
+        } else if (S->zc) {
             // one query per chunk and one upload serve the whole group; every member returns (Y, Z) and b* per chunk
             const zc_params & zp = rc.zcc->grp->params;
             const int chunks = rc.zcc->grp->chunks;
@@ -1524,6 +1991,10 @@ void call_deliver(routed_call & rc, ggml_tensor * dst) {
 void run_group(std::vector<std::unique_ptr<routed_call>> & g) {
     if (S->zc) {
         zc_run_group(g);
+        return;
+    }
+    if (S->stream) {
+        stream_run_group(g);
         return;
     }
     const size_t n = g.size();
@@ -1599,12 +2070,13 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
         zcc = std::make_shared<zc_call>();
         zcc->grp = &grp;
     }
+    stream_group * stg = S->stream ? &stream_ensure_group(ws) : nullptr;
     for (size_t i = 0; i < ws.size(); ++i) {
         auto rc = std::make_unique<routed_call>();
         rc->t_start = now_ms();
         const double setup_before = S->setup_ms;
         rc->we = &get_weight(ws[i]);
-        rc->setup_in_call = (S->lpn || S->zc) ? S->setup_ms - setup_before : 0.0;
+        rc->setup_in_call = (S->lpn || S->zc || S->stream) ? S->setup_ms - setup_before : 0.0;
         rc->wt = ws[i];
         rc->x = (const float *) xt->data;
         rc->T = T;
@@ -1615,6 +2087,12 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
             GGML_ASSERT(me != grp.wptr.end() && "dark-pouw: a zc group member is missing from its own group");
             rc->zc_member = (int) (me - grp.wptr.begin());
             rc->zcc = zcc;
+        }
+        if (stg) {
+            const auto me = std::find(stg->wptr.begin(), stg->wptr.end(), (const void *) ws[i]->data);
+            GGML_ASSERT(me != stg->wptr.end() && "dark-pouw: a stream group member is missing from its own group");
+            rc->zc_member = (int) (me - stg->wptr.begin());
+            rc->stg = stg;
         }
         if (i == 0) {
             rc->y = (float *) dst->data;
@@ -1645,9 +2123,7 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
     }
 }
 
-void write_stats() {
-    if (!S) return;
-    std::lock_guard<std::mutex> lk(S->mu);
+void write_stats_locked() {
     auto phases = [](const phase_sum & p) {
         std::ostringstream o;
         o << "{\"quant\": " << p.quant << ", \"encrypt\": " << p.enc << ", \"commit\": " << p.commit << ", \"prep\": " << p.prep << ", \"mine\": " << p.mine
@@ -1660,7 +2136,7 @@ void write_stats() {
         if (c == '"' || c == '\\' || c == '\n') c = ' ';
     }
     std::ostringstream js;
-    js << "{\n  \"scheme\": \"" << (S->zc ? "rlwe" : S->lpn ? "lpn" : "mlwe") << "\",\n  \"backend\": \"" << backend << "\",\n  \"security_level\": \""
+    js << "{\n  \"scheme\": \"" << (S->stream ? "stream" : S->zc ? "rlwe" : S->lpn ? "lpn" : "mlwe") << "\",\n  \"backend\": \"" << backend << "\",\n  \"security_level\": \""
        << (S->sec == security_level::everyday_80 ? "everyday_80" : "standard_128") << "\", \"security_bits\": " << (int) S->sec
        << ", \"L\": " << S->L << ", \"d_lwe_override\": " << S->d_lwe << ", \"route_head\": " << (S->head ? "true" : "false")
        << ", \"threads\": " << n_threads() << ", \"pad\": " << S->pad << ", \"combine\": \"" << (S->combine_3pc ? "3pc" : "client") << "\""
@@ -1758,6 +2234,46 @@ void write_stats() {
            << ", \"apply\": " << S->zc_apply_ms << ", \"mine\": " << S->zc_mine_ms << ", \"settle\": " << S->zc_settle_ms
            << "}}";
     }
+    if (S->stream) {
+        const stream_state & st = S->st;
+        int chunks = 0;
+        uint32_t delta_bits = 0;
+        size_t sketch = 0;
+        for (const auto & gv : st.groups) {
+            chunks = std::max(chunks, gv.second->chunks);
+            for (const auto & m : gv.second->members) {
+                for (const auto & sk : m.sketches) {
+                    delta_bits = std::max(delta_bits, sk.lp.delta_bits);
+                    sketch += sk.state_bytes();
+                }
+            }
+        }
+        js << ",\n  \"stream\": {\"params\": {\"ring_n\": " << st.p.n << ", \"q_bits\": " << STREAM_Q_BITS << ", \"production\": "
+           << (st.p.production ? "true" : "false") << "}, \"upload_bytes_per_row\": " << st.p.upload_bytes_per_row()
+           << ", \"prestage\": " << (st.prestage ? "true" : "false") << ", \"groups\": " << st.groups.size() << ", \"chunks_max\": " << chunks
+           << ", \"delta_bits_max\": " << delta_bits << ", \"sessions\": " << st.sessions << ", \"ksk_bytes\": " << st.ksk_bytes
+           << ", \"queries\": " << st.queries << ", \"settlements\": " << st.settles << ", \"settlement_failures\": " << st.settle_fail
+           << ", \"sk_reads\": " << st.sk_reads << ", \"custodians\": 0, \"client_sketch_mb\": " << (double) sketch / 1048576.0
+           << ", \"ms\": {\"register\": " << st.register_ms << ", \"sketch_build\": " << st.sketch_ms << ", \"keygen\": " << st.keygen_ms
+           << ", \"encrypt\": " << st.encrypt_ms << "}}";
+    }
+    if (S->link) {
+        js << ",\n  \"split\": {\"miner\": \"" << (S->worker_endpoint.empty() ? "in-process" : "worker") << "\", \"frame_bytes_sent\": " << S->link->sent
+           << ", \"frame_bytes_received\": " << S->link->received << ", \"aborted\": " << (S->aborted.empty() ? std::string("null") : "\"" + S->aborted + "\"")
+           << ", \"groups\": {";
+        bool fw = true;
+        for (const auto & kv : S->wire) {
+            const wire_rec & w = kv.second;
+            js << (fw ? "\n" : ",\n") << "    \"" << kv.first << "\": {\"queries\": " << w.queries << ", \"rows\": " << w.rows
+               << ", \"bytes_up\": " << w.up << ", \"bytes_down\": " << w.down;
+            if (S->stream) js << ", \"bytes_down_with_scan\": " << w.down_with_scan << ", \"bytes_down_unpacked\": " << w.down_unpacked;
+            js << ", \"ms\": {\"roundtrip\": " << w.roundtrip_ms << ", \"miner_scan\": " << w.miner_scan_ms
+               << ", \"miner_wait\": " << w.miner_wait_ms << ", \"miner_pack\": " << w.miner_pack_ms << ", \"verify\": " << w.verify_ms
+               << ", \"decrypt\": " << w.decrypt_ms << "}}";
+            fw = false;
+        }
+        js << "}}";
+    }
     if (S->dnl && !S->nonlin) {
         S->custodian_stats = S->dnl->finish();
         js << ",\n  \"remote_custodians\": {\"decrypts\": " << S->remote_decrypts
@@ -1786,6 +2302,14 @@ void write_stats() {
     js << "\n}\n";
     std::ofstream(S->stats_path) << js.str();
     fprintf(stderr, "dark-pouw: %llu calls, stats in %s\n", (unsigned long long) S->calls, S->stats_path.c_str());
+}
+
+void write_stats() {
+    if (!S) return;
+    std::lock_guard<std::mutex> lk(S->mu);
+    write_stats_locked();
+    S->st.next.reset();
+    S->link.reset(); // stops an in-process miner's packing thread before static destructors run
 }
 
 // ---------------------------------------------------------------- nonlinear ops through the custodians
@@ -2033,7 +2557,10 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
             if (!strcmp(scheme,"lpn")) S->lpn = true;
             else if (strcmp(scheme,"mlwe")) GGML_ABORT("DPW_SCHEME must be lpn or mlwe");
         }
-        S->head = env_int("DPW_HEAD", 1) != 0;
+        if (const char * v = getenv("DPW_WORKER_ENDPOINT")) S->worker_endpoint = v;
+        const char * unmask = getenv("DPW_UNMASK");
+        // with a miner behind a link the output head stays here unless asked for
+        S->head = env_int("DPW_HEAD", S->worker_endpoint.empty() && !(unmask && !strcmp(unmask, "stream")) ? 1 : 0) != 0;
         S->L = env_int("DPW_L", 127);
         const int sec_bits = env_int("DPW_SECURITY", 128);
         if (sec_bits == 128) {
@@ -2056,7 +2583,26 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
         S->pad = env_int("DPW_PAD", SUB);
         if (const char * v = getenv("DPW_UNMASK")) {
             if (!strcmp(v, "rlwe")) S->zc = true;
-            else if (strcmp(v, "mlwe")) GGML_ABORT("dark-pouw: DPW_UNMASK=%s must be rlwe or mlwe", v);
+            else if (!strcmp(v, "stream")) S->stream = true;
+            else if (strcmp(v, "mlwe")) GGML_ABORT("dark-pouw: DPW_UNMASK=%s must be stream, rlwe or mlwe", v);
+        }
+        if (S->stream) {
+            if (S->lpn) GGML_ABORT("dark-pouw: DPW_UNMASK=stream replaces the pipeline; DPW_SCHEME=lpn cannot combine with it");
+            if (S->settle_every == 0) GGML_ABORT("dark-pouw: DPW_UNMASK=stream settles before every decryption; DPW_SETTLE=0 is not available");
+            if (!getenv("DPW_SECURITY")) S->sec = security_level::everyday_80;
+            S->st.p = S->sec == security_level::everyday_80 ? stream_params::everyday80() : stream_params::standard128();
+            if (const char * v = getenv("DPW_STREAM_PARAMS")) {
+                S->st.p = stream_params::insecure_test(atoi(v));
+                if (!S->st.p.valid()) GGML_ABORT("dark-pouw: DPW_STREAM_PARAMS=%s must be a power of two from 16 to %d", v, ZC_RING_N_MAX);
+                fprintf(stderr, "dark-pouw: DPW_STREAM_PARAMS=%s overrides the stream ring degree: INSECURE, testing only\n", v);
+            }
+            S->st.force_chunks = env_int("DPW_STREAM_CHUNKS", 0);
+            S->st.prestage = env_int("DPW_STREAM_PRESTAGE", 1) != 0;
+            fprintf(stderr, "dark-pouw: zero-custodian StreamReinsPIRe (ring_n=%d, %s), %zu B key per row and session, sketch tau=%d, settle before every sk read\n",
+                    S->st.p.n, S->st.p.production ? "production" : "INSECURE test parameters", S->st.p.upload_bytes_per_row(), STREAM_SKETCH_TAU);
+        }
+        if (!S->worker_endpoint.empty() && !S->zc && !S->stream && !S->lpn) {
+            GGML_ABORT("dark-pouw: DPW_WORKER_ENDPOINT serves DPW_UNMASK=stream, DPW_UNMASK=rlwe and DPW_SCHEME=lpn");
         }
         if (S->zc) {
             if (S->lpn) GGML_ABORT("dark-pouw: DPW_UNMASK=rlwe replaces the pipeline; DPW_SCHEME=lpn cannot combine with it");
@@ -2122,9 +2668,11 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
         if (S->pad != SUB && S->pad != R) {
             GGML_ABORT("dark-pouw: DPW_PAD=%d must be %d or %d", S->pad, SUB, R);
         }
+        if (S->stream && (S->nonlin || !S->custodian_endpoints.empty())) GGML_ABORT("dark-pouw: DPW_UNMASK=stream has no custodians");
         if (S->zc && S->nonlin) GGML_ABORT("dark-pouw: DPW_NONLIN=1 needs the custodians of the MLWE path; DPW_UNMASK=rlwe has none");
         if (S->lpn && S->nonlin && !S->combine_3pc) GGML_ABORT("sealed LPN outputs require DPW_COMBINE=3pc");
         S->use_gpu = env_int("DPW_GPU", 1) != 0;
+        if (!S->worker_endpoint.empty() && !S->lpn) S->use_gpu = false; // the GPU work is the worker's
         S->overlap = env_int("DPW_OVERLAP", 1) != 0;
         if (const char * v = getenv("DPW_SEED")) {
             S->fixed_seed = true;
@@ -2152,7 +2700,7 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
             fprintf(stderr, "dark-pouw: %s kernel mines full row tiles only; job rows padded to %d\n", DPW_GPU_NAME, S->pad);
         }
 #endif
-        fprintf(stderr, "dark-pouw: %s miner backend %s, security=%s (%d-bit), L=%d, d_lwe=%s, pad %d, combine %s, threads %d\n", S->lpn ? "lpn" : "mlwe", S->backend.c_str(),
+        fprintf(stderr, "dark-pouw: %s %s backend %s, security=%s (%d-bit), L=%d, d_lwe=%s, pad %d, combine %s, threads %d\n", S->stream ? "stream" : S->zc ? "rlwe" : S->lpn ? "lpn" : "mlwe", S->worker_endpoint.empty() ? "miner" : "client", S->backend.c_str(),
                 S->sec == security_level::everyday_80 ? "everyday_80" : "standard_128", (int) S->sec, S->L,
                 S->lpn ? "unused" : S->d_lwe > 0 ? std::to_string(S->d_lwe).c_str() : "per plane count", S->pad, S->combine_3pc ? "3pc" : "client", n_threads());
         atexit(write_stats);

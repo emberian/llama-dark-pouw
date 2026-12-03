@@ -182,11 +182,12 @@ static void test_pad_split() {
     zc_layer_params lp_tight = lp2;
     lp_tight.msg_abs_max = 1;
     zc_pad pad_tight;
-    CHECK(two.precompute_pad(lp_tight, pad_tight));
+    zc_session three(p, seed, 2, key); // two already holds a pad of this layer
+    CHECK(three.precompute_pad(lp_tight, pad_tight));
     {
         std::vector<int8_t> hot((size_t) 2 * lp_tight.k, 127);
         zc_query refused;
-        CHECK(!two.apply_pad(lp_tight, pad_tight, hot.data(), refused));
+        CHECK(!three.apply_pad(lp_tight, pad_tight, hot.data(), refused));
         CHECK(pad_tight.b_mask.empty()); // the pad is spent anyway
     }
 }

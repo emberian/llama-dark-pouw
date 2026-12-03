@@ -52,10 +52,12 @@ class zc_ntt {
     static std::shared_ptr<const zc_ntt> for_degree(int n);
     explicit zc_ntt(int n);
     int degree() const { return n; }
+    uint64_t root() const { return psi; } // primitive 2n-th root: slot i holds a(root^(2 bitrev(i) + 1))
     void forward(uint64_t * a) const; // coefficients -> slots, in place
     void inverse(uint64_t * a) const; // slots -> coefficients, in place
   private:
     int n;
+    uint64_t psi = 0;
     std::vector<uint64_t> psi_rev, psi_inv_rev;
     uint64_t n_inv_mont;
 };
@@ -143,8 +145,13 @@ struct zc_response {
     std::vector<uint64_t> b_star; // rows x blocks x n, NTT domain
 };
 
+// Exact rows x N products of centered wide residues (rows x K) with W over Z. A scan function may run them on a GPU.
+using exact_scan_fn = std::function<bool(const int64_t * b, size_t rows, std::vector<__int128> & out)>;
+void exact_scan_cpu(const int64_t * b, size_t rows, const zc_weight & w, std::vector<__int128> & out);
+
 // Miner: Y = B W with its lift, and b* for every uploaded row. Holds no secret.
-bool zc_respond(const zc_hint & hint, const zc_weight & w, const zc_query & q, const uint64_t * upload, size_t upload_len, zc_response & out);
+bool zc_respond(const zc_hint & hint, const zc_weight & w, const zc_query & q, const uint64_t * upload, size_t upload_len, zc_response & out,
+                const exact_scan_fn * scan = nullptr);
 // The public a' (same for every client and session), rows x blocks x n.
 std::vector<uint64_t> zc_public_mask(const zc_hint & hint, size_t rows);
 
@@ -218,6 +225,17 @@ struct zc_client_sketch {
                 const std::vector<int64_t> & y5, const std::vector<int32_t> & z);
 };
 
+class zc_session;
+
+// A settled answer; only zc_session::verify_thin makes one.
+class zc_verdict {
+    friend class zc_session;
+    const zc_session * owner = nullptr;
+    const zc_layer_params * lp = nullptr;
+    const zc_response * resp = nullptr;
+    const std::vector<uint64_t> * a_prime = nullptr;
+};
+
 class zc_session {
   public:
     // `key` is the 32-byte session entropy (the caller draws it from the OS RNG).
@@ -250,6 +268,11 @@ class zc_session {
     bool verify_and_decrypt_thin(const zc_layer_params & lp, zc_client_sketch & sketch, const zc_hint & hint,
                                  const zc_query & q, const zc_response & resp, const std::vector<uint64_t> & a_prime,
                                  std::vector<int64_t> & out) const;
+    // The two halves of verify_and_decrypt_thin, so a caller can settle every part of an answer before the first read
+    // of the key. verify_thin reads no secret; decrypt takes the same resp and a_prime that verify_thin accepted.
+    bool verify_thin(const zc_layer_params & lp, zc_client_sketch & sketch, const zc_hint & hint, const zc_query & q,
+                     const zc_response & resp, const std::vector<uint64_t> & a_prime, zc_verdict & out) const;
+    bool decrypt(const zc_verdict & v, std::vector<int64_t> & out) const;
 
   private:
     zc_params p;

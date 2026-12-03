@@ -1,0 +1,179 @@
+// llama-dark-pouw-worker: the untrusted miner as its own process. It holds the public PTQ1_0 weights of a GGUF file
+// (on the GPU when one is compiled in) and answers the split protocol (dpw-split.h) over one persistent TCP
+// connection at a time. It never receives a secret key or a plaintext activation.
+//
+//   llama-dark-pouw-worker --model m.gguf [--host 127.0.0.1] [--port 0] [--port-file path] [--mode any|stream|zc|lpn]
+//                          [--no-prestage] [--no-gpu] [--threads n] [--inject-fault-call n] [--once] [--verbose]
+//
+// Clients are not authenticated: listen on a loopback or private address only.
+#include "dpw-split.h"
+#include "ggml.h"
+#include "gguf.h"
+
+#include <cerrno>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+using namespace dpw;
+
+namespace {
+
+struct model_file {
+    gguf_context * g = nullptr;
+    ggml_context * meta = nullptr;
+    const uint8_t * base = nullptr;
+    size_t size = 0;
+
+    bool open(const char * path) {
+        gguf_init_params ip{true, &meta};
+        g = gguf_init_from_file(path, ip);
+        if (!g) return false;
+        const int fd = ::open(path, O_RDONLY);
+        if (fd < 0) return false;
+        struct stat st{};
+        if (fstat(fd, &st) != 0) return false;
+        size = (size_t) st.st_size;
+        void * m = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (m == MAP_FAILED) return false;
+        base = (const uint8_t *) m;
+        return true;
+    }
+
+    const uint8_t * ptq1(const std::string & name, int64_t k, int64_t n) const {
+        const int64_t idx = gguf_find_tensor(g, name.c_str());
+        const ggml_tensor * t = ggml_get_tensor(meta, name.c_str());
+        if (idx < 0 || !t || t->type != GGML_TYPE_PTQ1_0 || t->ne[0] != k || t->ne[1] != n) return nullptr;
+        const size_t off = gguf_get_data_offset(g) + gguf_get_tensor_offset(g, idx);
+        if (off + ggml_nbytes(t) > size) return nullptr;
+        return base + off;
+    }
+};
+
+[[noreturn]] void usage() {
+    fprintf(stderr, "usage: llama-dark-pouw-worker --model m.gguf [--host h] [--port p] [--port-file f] [--mode any|stream|zc|lpn]\n"
+                    "       [--no-prestage] [--no-gpu] [--threads n] [--inject-fault-call n] [--once] [--verbose]\n");
+    exit(2);
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+    std::string model, host = "127.0.0.1", port = "0", port_file;
+    miner_options opt;
+    bool use_gpu = true, once = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto value = [&]() -> std::string {
+            if (i + 1 >= argc) usage();
+            return argv[++i];
+        };
+        if (a == "--model") model = value();
+        else if (a == "--host") host = value();
+        else if (a == "--port") port = value();
+        else if (a == "--port-file") port_file = value();
+        else if (a == "--mode") opt.mode = value();
+        else if (a == "--no-prestage") opt.prestage = false;
+        else if (a == "--no-gpu") use_gpu = false;
+        else if (a == "--threads") set_threads(atoi(value().c_str()));
+        else if (a == "--inject-fault-call") opt.fault_call = atoll(value().c_str());
+        else if (a == "--zc-expand-mb") opt.zc_expand_mb = atoi(value().c_str());
+        else if (a == "--once") once = true;
+        else if (a == "--verbose") opt.verbose = true;
+        else usage();
+    }
+    if (model.empty() || (opt.mode != "any" && opt.mode != "stream" && opt.mode != "zc" && opt.mode != "lpn")) usage();
+    signal(SIGPIPE, SIG_IGN);
+
+    model_file mf;
+    if (!mf.open(model.c_str())) {
+        fprintf(stderr, "dark-pouw worker: cannot read %s\n", model.c_str());
+        return 1;
+    }
+    gpu_ctx * g = nullptr;
+    std::string backend = "cpu";
+#ifdef DPW_HAVE_GPU
+    if (use_gpu) {
+        std::string err;
+        g = gpu_init(err);
+        if (!g) {
+            fprintf(stderr, "dark-pouw worker: GPU unavailable: %s (--no-gpu runs on the CPU)\n", err.c_str());
+            return 1;
+        }
+        backend = gpu_desc(g);
+    }
+#else
+    (void) use_gpu;
+#endif
+
+    addrinfo hints{}, * res = nullptr;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) {
+        fprintf(stderr, "dark-pouw worker: cannot resolve %s:%s\n", host.c_str(), port.c_str());
+        return 1;
+    }
+    const int ls = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    const int one = 1;
+    if (ls < 0 || setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0 || ::bind(ls, res->ai_addr, res->ai_addrlen) != 0 ||
+        ::listen(ls, 4) != 0) {
+        fprintf(stderr, "dark-pouw worker: cannot listen on %s:%s (%s)\n", host.c_str(), port.c_str(), strerror(errno));
+        return 1;
+    }
+    freeaddrinfo(res);
+    sockaddr_storage ss{};
+    socklen_t sl = sizeof(ss);
+    getsockname(ls, (sockaddr *) &ss, &sl);
+    char svc[16] = {};
+    getnameinfo((sockaddr *) &ss, sl, nullptr, 0, svc, sizeof(svc), NI_NUMERICSERV);
+    fprintf(stderr, "dark-pouw worker: %s, mode %s, prestage %d, listening on %s:%s\n", backend.c_str(), opt.mode.c_str(),
+            opt.prestage ? 1 : 0, host.c_str(), svc);
+    if (!port_file.empty()) {
+        const std::string tmp = port_file + ".tmp";
+        FILE * f = fopen(tmp.c_str(), "w");
+        if (!f) return 1;
+        fprintf(f, "%s\n", svc);
+        fclose(f);
+        rename(tmp.c_str(), port_file.c_str());
+    }
+
+    for (;;) {
+        const int fd = ::accept(ls, nullptr, nullptr);
+        if (fd < 0) {
+            if (errno == EINTR) continue;
+            return 1;
+        }
+        wire_tune_socket(fd);
+        uint64_t frames = 0, in_bytes = 0, out_bytes = 0;
+        {
+            // registrations and sessions live as long as the connection
+            miner_service service(g, backend, [&](const std::string & name, int64_t k, int64_t n) { return mf.ptq1(name, k, n); }, opt);
+            uint32_t type = 0;
+            bytes payload;
+            while (wire_recv(fd, type, payload)) {
+                ++frames;
+                in_bytes += payload.size();
+                uint32_t rt = 0;
+                bytes reply;
+                if (!service.handle(type, payload, rt, reply)) continue;
+                out_bytes += reply.size();
+                if (!wire_send(fd, rt, reply)) break;
+            }
+        }
+        ::close(fd);
+        fprintf(stderr, "dark-pouw worker: connection closed after %llu frames, %llu bytes in, %llu bytes out\n",
+                (unsigned long long) frames, (unsigned long long) in_bytes, (unsigned long long) out_bytes);
+        if (once) break;
+    }
+    return 0;
+}
