@@ -4,6 +4,14 @@
 // CRT + rounding -> optional Freivalds settlement -> rescale to f32.
 //
 // Environment:
+//   DPW_UNMASK=rlwe        zero-custodian RLWE pipeline for the routed matmuls (tools/dark-pouw/zero-custodian.*):
+//                          one LWE query per K-chunk and one RLWE upload per sibling group, the miner's Y = B W and
+//                          b* = sum b^ . H^, the thin product settlement through the ClientSettledSketch (no read of
+//                          W or H online) and the public mask settlement, both before the RLWE key is read. No
+//                          custodians, no planes, no tickets (the verified product is the work)
+//   DPW_ZC_PARAMS=d,n      zc_params override (INSECURE, testing only; default: standard128 or everyday80 by
+//                          DPW_SECURITY). The compact hint is 5 * D bytes per column and every block's NTT table is
+//                          expanded from it on demand under the DPW_ZC_EXPAND_MB budget (default 8192)
 //   DPW_SCHEME=mlwe|lpn    masking and mining protocol (default mlwe)
 //   DPW_LAYERS=all|a-b,c   layers to route (default all)      DPW_HEAD=0|1        route output.weight (default 1)
 //   DPW_L=127              integer group-scale levels         DPW_D_LWE=0         LWE dimension (0: min_secure_d_lwe
@@ -25,6 +33,7 @@
 //                          the client subtracts the three partials and rounds (single-party view of the phase)
 #include "dark-pouw.h"
 #include "dark-nonlin-client.h"
+#include "zero-custodian.h"
 #ifdef DPW_HAVE_GPU
 #include "dark-pouw-gpu.h"
 #if defined(DPW_HAVE_METAL)
@@ -38,6 +47,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -67,6 +77,7 @@ struct weight_entry {
     std::unique_ptr<lpn_weight> lpn;
     registered_ptq1_weight ptq1;
     double setup_ms = 0;
+    bool remote_weight_sent = false; // endpoint mode: the public weight was shipped for custodian-side U_p hints
 #ifdef DPW_HAVE_GPU
     gpu_weight * gw = nullptr;
 #endif
@@ -105,6 +116,57 @@ struct nl_rec {
     int32_t swapped = 0;
 };
 
+// ---------------------------------------------------------------- zero-custodian RLWE (DPW_UNMASK=rlwe)
+
+// One member W_i of a sibling group, split into `chunks` independent zc layers over consecutive K-chunks: the
+// decrypted chunk outputs sum to the full product. `gain` (fallback for weights no chunk count tames) requantizes
+// the chunk weights by a power of two that the public rescale divides back out.
+struct zc_member {
+    weight_entry * we = nullptr; // owned by S->weights
+    std::vector<zc_weight> w;    // per chunk: K/C x N row-major
+    std::vector<uint64_t> layer; // per chunk zc layer id
+    int gain = 1;
+    int chunks = 1;
+    std::deque<zc_hint> hints;             // per chunk (move-only)
+    std::deque<zc_layer_params> lps;       // per chunk, derived with the chunk's common Delta
+    std::deque<zc_client_sketch> sketches; // per chunk (move-only)
+    double setup_ms = 0;
+};
+
+// Window bound of one (member, chunk) layer for the quantizer: the integer row must satisfy sup * l1 <= msg and
+// l2^2 * l2sq <= msg^2 in every chunk of every member before the pad is applied.
+struct zc_win {
+    uint64_t l1 = 0, l2sq = 0, msg = 0;
+};
+
+// A sibling group of hooked matmuls over one input X: every member shares K, the chunk count and the per-chunk
+// layer ids; one query per chunk and one RLWE upload (it encodes S, which every layer shares) serve the group.
+struct zc_group {
+    uint64_t id = 0;
+    zc_params params;
+    int64_t k = 0;               // the shared input width
+    size_t max_rows = 0;         // the row count the layer params were derived for; a larger call re-derives
+    int chunks = 1;
+    int64_t chunk_k = 0;
+    std::vector<uint32_t> delta_bits; // per chunk: max over the members' own smallest
+    std::deque<zc_member> members;    // deque: a member holds the move-only hints and sketches and must not relocate
+    std::vector<const void *> wptr;   // member weight data pointer, order as first seen
+    std::vector<std::string> names;   // same order, for messages
+    std::vector<zc_win> win;          // (member, chunk) window bounds for the quantizer
+    const char * wptr_name(size_t i) const { return names[i].c_str(); }
+};
+
+// One group-call: the session, one pad, query and response per chunk, and the upload (CT_S, input-independent,
+// one per session: every chunk layer reads the same S).
+struct zc_call {
+    zc_group * grp = nullptr;
+    std::unique_ptr<zc_session> sess;
+    std::vector<zc_query> q;          // per chunk
+    std::vector<zc_pad> pads;         // per chunk, spent by apply_pad in the front stage
+    std::vector<int8_t> x8;           // the quantized rows as the queries take them
+    std::vector<uint64_t> upload;     // rows * ct_per_row * ring_n, shared by every chunk layer
+};
+
 struct state {
     std::mutex mu;
     bool all_layers = true;
@@ -115,6 +177,15 @@ struct state {
     bool lpn = false;
     std::map<int64_t, std::unique_ptr<lpn_basis>> bases;
     bool use_gpu = true, fixed_seed = false, combine_3pc = true;
+    // zero-custodian RLWE pipeline (DPW_UNMASK=rlwe)
+    bool zc = false, zc_seed_drawn = false;
+    zc_params zc_p;
+    digest zc_seed{};
+    int zc_expand_mb = 8192;
+    std::map<uint64_t, std::unique_ptr<zc_group>> zc_groups;
+    uint64_t zc_member_calls = 0, zc_sessions = 0, zc_settles = 0, zc_settle_fail = 0, zc_sk_reads = 0;
+    uint64_t zc_pad_pre = 0, zc_queries = 0, zc_uploads = 0, zc_rebuilds = 0;
+    double zc_pad_ms = 0, zc_apply_ms = 0, zc_mine_ms = 0, zc_settle_ms = 0, zc_setup_ms = 0;
     // nonlinear ops through the three custodians (DPW_NONLIN=1)
     bool nonlin = false;
     int nonlin_threads = 2, nonlin_check_every = 0;
@@ -122,6 +193,7 @@ struct state {
     std::vector<std::string> custodian_endpoints; // DPW_CUSTODIAN_ENDPOINTS: remote TCP custodians instead of spawned ones
     std::string custodian_psk_file;
     dnl_client * dnl = nullptr;
+    uint64_t remote_decrypts = 0, remote_out_ids = 0;
     std::map<const ggml_tensor *, struct nl_rec> nl_recs;
     std::map<const void *, sealed_tensor_entry> sealed_shares;
     uint64_t nl_calls[5] = {}, nl_checks[5] = {}, nl_sealed_routed = 0;
@@ -229,6 +301,13 @@ weight_entry & get_weight(const ggml_tensor * w) {
             e.w.row_scale[(size_t) r] = (float) (sum / (double) nb);
         });
     }
+    if (S->zc) {
+        // the zero-custodian path keeps only the parsed tern weight: its own int8 operand, hints and sketches are
+        // per sibling group (zc_ensure_group); there is nothing to mine on the GPU
+        e.setup_ms = now_ms() - t0;
+        S->setup_ms += e.setup_ms;
+        return e;
+    }
 #ifdef DPW_HAVE_GPU
     if (S->g) {
         e.gw = gpu_weight_upload(S->g, e.w);
@@ -303,6 +382,7 @@ struct routed_call {
     cmlwe_shares sh;
     // MLWE stages
     cmlwe_ct ct;
+    digest jb_seed_a{}; // drawn in the front: the public A seed of this call's batch (remote prep needs it early)
     const cmlwe_hints * hp = nullptr;
     job jb;
     header h;
@@ -325,6 +405,10 @@ struct routed_call {
     lpn_operands lop;
     lpn_result lres;
     bool lpn_flight = false;
+    // zero-custodian stages: the group call (shared with the siblings) and this member's per-chunk responses
+    std::shared_ptr<zc_call> zcc;
+    std::vector<zc_response> zresp;
+    int zc_member = -1; // index of this weight in the sibling group
 };
 
 // sibling calls a group's first node computed, in node order, with the input they read
@@ -334,7 +418,22 @@ struct sibling_stash {
     std::vector<uint8_t> x;
 } g_sib;
 
-// 2. encryption under this weight's own Compact-MLWE key (independent 65,536-row budget per tensor)
+// The remote-custodian client (endpoint mode): shared by the decrypt path and the nonlinear ops. The first use
+// connects to the three daemons and runs the authenticated channel handshake.
+dnl_client & ensure_dnl() {
+    if (!S->dnl) {
+        if (!S->custodian_endpoints.empty()) {
+            S->dnl = new dnl_client(S->custodian_endpoints, chan_key_from_file(S->custodian_psk_file));
+        } else {
+            GGML_ABORT("dark-pouw: DPW_NONLIN_BIN not set"); // unreachable: nl_compute checks first
+        }
+    }
+    return *S->dnl;
+}
+
+// 2. encryption under this weight's own Compact-MLWE key (independent 65,536-row budget per tensor). With
+// DPW_CUSTODIAN_ENDPOINTS the custodians draw their own S_p remotely (GEN) and answer the public-key part of the
+// batch (PREP); this process never sees a secret key share.
 void mlwe_encrypt(routed_call & rc) {
     weight_entry & we = *rc.we;
     const auto & cp = we.cp;
@@ -345,14 +444,53 @@ void mlwe_encrypt(routed_call & rc) {
         const size_t old_kb = key.bytes();
         if (key.k == K) S->rekeys++;
         const int d = S->d_lwe > 0 ? S->d_lwe : min_secure_d_lwe(cp.n_planes, S->sec);
-        if (!cmlwe_keygen(key, K, d, cp, draw("cmlwe/keygen", rc.call), S->sec)) {
+        const std::string why = cmlwe_d_lwe_refusal(d, cp.n_planes, S->sec);
+        if (!why.empty()) {
+            GGML_ABORT("dark-pouw: refusing Compact-MLWE key for %s (K=%lld): %s (DPW_D_LWE)", rc.wt->name, (long long) K, why.c_str());
+        }
+        if (!S->custodian_endpoints.empty()) {
+            // remote keygen: every custodian draws and keeps only its own S_p; the key struct stays empty
+            static std::atomic<uint64_t> g_remote_gen{1};
+            const uint64_t gen = g_remote_gen.fetch_add(1);
+            ensure_dnl().dpd2_keygen(gen, K, d, cp, S->sec, draw("cmlwe/keygen", rc.call));
+            key = cmlwe_key{};
+            key.d = d;
+            key.k = K;
+            key.cp = cp;
+            key.sec = S->sec;
+            key.gen = gen;
+            key.remote_gen = true;
+            S->keys_bytes_used = S->keys_bytes_used - old_kb + 0;
+        } else if (!cmlwe_keygen(key, K, d, cp, draw("cmlwe/keygen", rc.call), S->sec)) {
             GGML_ABORT("dark-pouw: refusing Compact-MLWE key for %s (K=%lld): %s (DPW_D_LWE)", rc.wt->name, (long long) K,
                        cmlwe_d_lwe_refusal(d, cp.n_planes, S->sec).c_str());
+        } else {
+            S->keys_bytes_used = S->keys_bytes_used - old_kb + key.bytes();
         }
-        S->keys_bytes_used = S->keys_bytes_used - old_kb + key.bytes();
     }
     const digest se[3] = {draw("cmlwe/seed_e0", rc.call), draw("cmlwe/seed_e1", rc.call), draw("cmlwe/seed_e2", rc.call)};
-    GGML_ASSERT(cmlwe_encrypt(key, rc.xi.data(), T, draw("cmlwe/seed_a", rc.call), se, rc.ct));
+    if (!S->custodian_endpoints.empty()) {
+        // remote prep: the custodians return their public (A S_p) mod Q parts; A itself is public and expands here
+        const uint64_t batch = key.batches++;
+        key.rows_used += (uint64_t) T;
+        std::array<std::vector<uint64_t>, 3> as_mod_q;
+        ensure_dnl().dpd2_prep(key.gen, rc.jb_seed_a, batch, T, K, key.d, cp, as_mod_q);
+        cmlwe_enc_prep prep;
+        prep.t_tok = T;
+        prep.k = K;
+        prep.d = key.d;
+        prep.key_gen = key.gen;
+        prep.cp = cp;
+        prep.sec = S->sec;
+        prep.seed_a = rc.jb_seed_a;
+        prep.batch = batch;
+        cmlwe_expand_a_public(rc.jb_seed_a, batch, T, key.d, cp.q, prep.a);
+        prep.as_mod_q = std::move(as_mod_q);
+        GGML_ASSERT(cmlwe_encrypt_prepared(prep, rc.xi.data(), se, rc.ct));
+        rc.ms.enc = now_ms() - t0;
+        return;
+    }
+    GGML_ASSERT(cmlwe_encrypt(key, rc.xi.data(), T, rc.jb_seed_a, se, rc.ct));
     rc.ms.enc = now_ms() - t0;
 }
 
@@ -363,6 +501,10 @@ void mlwe_hints(routed_call & rc) {
     const auto & w = we.w;
     const int64_t K = w.k, N = w.n;
     cmlwe_key & key = we.key;
+    if (key.remote_gen) {
+        rc.hp = nullptr; // the remote custodians hold their own U_p (DPD2 WEIGHT); nothing to precompute here
+        return;
+    }
     if (we.hints.key_gen != key.gen && S->hint_budget_mb > 0) {
         const size_t approx_need = 3ull * (size_t) N * (size_t) key.d * sizeof(int16_t);
         const size_t old_b = we.hints.bytes();
@@ -741,6 +883,35 @@ void mlwe_settle_decrypt(routed_call & rc) {
     // 6. custodians decrypt the active rows using offline mod-Q hints U_p = S_p W (after tile + ciphertext verification)
     cmlwe_dec_timing dt;
     const cmlwe_key & key = we.key;
+    if (!S->custodian_endpoints.empty()) {
+        // miner-blind: the partial decryptions and the 3PC rounding run at the three remote custodians (DPD2);
+        // this process receives only the summed F_p61 output (or, sealed, nothing but the out_id ack)
+        const double tr = now_ms();
+        if (!we.remote_weight_sent) {
+            ensure_dnl().dpd2_weight(key.gen, we.wm.w_digest, we.w);
+            we.remote_weight_sent = true;
+        }
+        uint32_t db = 0;
+        while ((1ULL << db) < cp.delta) ++db;
+        const uint64_t hq = (cp.q - 1) / 2;
+        const uint64_t window = (hq - cp.delta / 2) / cp.delta;
+        const uint64_t max_sym = window >= 2 ? (window - 1) / 2 : 0;
+        const uint64_t m_bias = cp.m_bias ? cp.m_bias : std::min<uint64_t>((uint64_t) K * 127u * 127u, max_sym);
+        GGML_ASSERT(rc.do_settle && !rc.seal_only && "remote custodians decrypt only settled tokens (DPW_SETTLE=1)");
+        const digest nonce = draw("cmlwe/dec-nonce", rc.call);
+        std::vector<int64_t> zr;
+        const bool ok = ensure_dnl().dpd2_decrypt(key.gen, we.wm.w_digest, rc.ct.seed_a, rc.ct.batch, T, K, w.n, cp,
+                                                  m_bias, sct.a_digest, rc.ct.b_q, sct.y_c, nonce, false,
+                                                  ++S->remote_out_ids, &zr);
+        S->remote_decrypts++;
+        if (!ok) {
+            GGML_ABORT("dark-pouw: remote 3-party decrypt of %s (call %llu) failed or left the message window",
+                       wt->name, (unsigned long long) rc.call);
+        }
+        rc.z = std::move(zr); // the shares were summed one at a time at the client; no triple was ever held here
+        rc.ms.custodian = now_ms() - tr;
+        return;
+    }
     if (S->combine_3pc) {
         const digest dmask = draw("cmlwe/dec-mask", rc.call);
         std::vector<int64_t> * z_ptr = rc.seal_only ? nullptr : &rc.z;
@@ -866,6 +1037,325 @@ void lpn_settle(routed_call & rc) {
     rc.ms.settle = now_ms() - t0;
 }
 
+// ---------------------------------------------------------------- zero-custodian RLWE stages
+
+void call_front(routed_call & rc); // 1. quantization and the scheme front (defined below)
+void call_output(routed_call & rc); // 7. rescale, accuracy check, accounting
+
+// Stable id of a sibling group: the sorted member names. The group matrix A_g, the hints and the sketches are all
+// keyed by it, so the same set of hooked matmuls meets the same A_g in every call.
+uint64_t zc_group_id_of(const std::vector<const ggml_tensor *> & ws) {
+    std::vector<std::string> names;
+    for (const ggml_tensor * w : ws) names.emplace_back(w->name);
+    std::sort(names.begin(), names.end());
+    ts h(ds::SEED);
+    h.absorb("dark-pouw/zc/group/v1", 24);
+    for (const std::string & n : names) h.absorb_u32((uint32_t) n.size()).absorb(n.data(), n.size());
+    const digest d = h.digest_out();
+    uint64_t id = 0;
+    for (int i = 0; i < 8; ++i) id |= (uint64_t) d[i] << (8 * i);
+    return id;
+}
+
+// Layer id of one K-chunk of a group: each chunk is its own zc layer with its own A_c, so its worst column bounds
+// only K/C entries of the query row and the message window admits |x| = 127 where the full row could not.
+uint64_t zc_chunk_layer(uint64_t group, int chunk) {
+    ts h(ds::SEED);
+    h.absorb("dark-pouw/zc/chunk/v1", 24);
+    h.absorb_u64(group).absorb_u64((uint64_t) chunk);
+    const digest d = h.digest_out();
+    uint64_t id = 0;
+    for (int i = 0; i < 8; ++i) id |= (uint64_t) d[i] << (8 * i);
+    return id;
+}
+
+// Split the decoded int8 weight into `chunks` consecutive K-chunks.
+static void zc_split_weight(const std::vector<int8_t> & full, int64_t k, int64_t n, int chunks, std::vector<zc_weight> & out) {
+    const int64_t ck = k / chunks;
+    out.assign((size_t) chunks, zc_weight{});
+    for (int c = 0; c < chunks; ++c) {
+        out[(size_t) c].k = ck;
+        out[(size_t) c].n = n;
+        out[(size_t) c].w.resize((size_t) (ck * n));
+        parallel_for(k, [&](int64_t kk) {
+            if (kk / ck == c) memcpy(&out[(size_t) c].w[(size_t) (kk % ck) * n], &full[(size_t) kk * n], (size_t) n);
+        });
+    }
+}
+
+// Derive every (member, chunk) with its chunk's common Delta and rebuild the sketches (the layer digest covers
+// max_rows, so a grown row count forces both). The chunk weights themselves do not depend on the row count.
+void zc_derive_group(zc_group & g, size_t rows) {
+    g.delta_bits.assign((size_t) g.chunks, 4);
+    for (size_t i = 0; i < g.members.size(); ++i) {
+        zc_member & m = g.members[i];
+        for (int c = 0; c < g.chunks; ++c) {
+            zc_layer_params lp;
+            if (!zc_derive(m.hints[(size_t) c], m.w[(size_t) c], rows, 4, lp)) {
+                GGML_ABORT("dark-pouw: no Delta holds the zc noise for %s chunk %d at %zu rows (K=%lld)",
+                           g.wptr_name(i), c, rows, (long long) m.w[(size_t) c].k);
+            }
+            g.delta_bits[(size_t) c] = std::max(g.delta_bits[(size_t) c], lp.delta_bits);
+        }
+    }
+    for (size_t i = 0; i < g.members.size(); ++i) {
+        zc_member & m = g.members[i];
+        m.sketches.clear();
+        m.lps.clear();
+        const double t0 = now_ms();
+        for (int c = 0; c < g.chunks; ++c) {
+            zc_layer_params lp;
+            if (!zc_derive(m.hints[(size_t) c], m.w[(size_t) c], rows, g.delta_bits[(size_t) c], lp)) {
+                GGML_ABORT("dark-pouw: zc re-derive with the common Delta refused for %s chunk %d", g.wptr_name(i), c);
+            }
+            m.lps.push_back(lp);
+            digest pkey = draw("zc/sketch", g.id * 131072 + (uint64_t) i * 1024 + (uint64_t) c);
+            zc_client_sketch sk;
+            if (!zc_client_sketch::build(lp, m.w[(size_t) c], m.hints[(size_t) c], pkey, sk)) {
+                GGML_ABORT("dark-pouw: zc ClientSettledSketch build refused for %s chunk %d (bounds outside the dual-prime range)",
+                           g.wptr_name(i), c);
+            }
+            m.sketches.push_back(std::move(sk));
+        }
+        const double dt = now_ms() - t0;
+        m.setup_ms += dt;
+        S->zc_setup_ms += dt;
+    }
+    // the quantizer's per-(member, chunk) window bounds
+    g.win.clear();
+    for (size_t i = 0; i < g.members.size(); ++i) {
+        for (int c = 0; c < g.chunks; ++c) {
+            const zc_layer_params & lp = g.members[i].lps[(size_t) c];
+            g.win.push_back({lp.col_l1_max, lp.col_l2sq_max, (uint64_t) lp.msg_abs_max});
+        }
+    }
+    g.max_rows = rows;
+}
+
+// Decode the PTQ1_0 weight, split it, and search (gain, chunks) for the first combination whose every chunk layer
+// admits |x| = 127: gain costs weight precision, chunk count costs per-chunk settle work, so gain stays last.
+zc_group & zc_ensure_group(const std::vector<const ggml_tensor *> & ws, size_t rows) {
+    const uint64_t id = zc_group_id_of(ws);
+    auto it = S->zc_groups.find(id);
+    if (it != S->zc_groups.end()) {
+        zc_group & g = *it->second;
+        if (rows > g.max_rows) {
+            ++S->zc_rebuilds;
+            zc_derive_group(g, rows); // the first call (prefill) usually fixes the largest row count
+        }
+        return g;
+    }
+    if (!S->zc_seed_drawn) {
+        S->zc_seed = draw("zc/seed", 0);
+        S->zc_seed_drawn = true;
+    }
+    auto g = std::make_unique<zc_group>();
+    g->id = id;
+    g->params = S->zc_p;
+    g->k = ws[0]->ne[0];
+    GGML_ASSERT(g->k % 128 == 0 && "dark-pouw: zc chunking needs K in multiples of 128");
+    const int max_chunks = (int) std::min<int64_t>(64, g->k / 128);
+    for (size_t i = 0; i < ws.size(); ++i) {
+        zc_member & m = g->members.emplace_back();
+        m.we = &get_weight(ws[i]);
+        g->wptr.push_back(ws[i]->data);
+        g->names.push_back(ws[i]->name);
+        const double t0 = now_ms();
+        // the miner's int8 operand: trit * q of every PTQ1_0 block, transposed to K x N row-major
+        std::vector<int8_t> nt;
+        tern_weight_decode_all(m.we->w, nt);
+        std::vector<int8_t> full((size_t) (m.we->w.k * m.we->w.n));
+        parallel_for(m.we->w.n, [&](int64_t c) {
+            for (int64_t kk = 0; kk < m.we->w.k; ++kk) full[(size_t) kk * m.we->w.n + c] = nt[(size_t) c * m.we->w.k + kk];
+        });
+        std::vector<int8_t>().swap(nt);
+        bool ok = false;
+        for (m.gain = 1; m.gain <= 256 && !ok; m.gain <<= 1) {
+            if (m.gain > 1) {
+                const double inv = 1.0 / (double) m.gain;
+                parallel_for((int64_t) full.size(), [&](int64_t idx) {
+                    full[(size_t) idx] = (int8_t) std::lround((double) full[(size_t) idx] * inv);
+                });
+            }
+            for (int chunks = 1; chunks <= max_chunks && !ok; chunks <<= 1) {
+                if (g->k % chunks != 0) continue;
+                zc_split_weight(full, m.we->w.k, m.we->w.n, chunks, m.w);
+                m.chunks = chunks;
+                m.layer.assign((size_t) chunks, 0);
+                for (int c = 0; c < chunks; ++c) m.layer[(size_t) c] = zc_chunk_layer(id, c);
+                m.hints.clear();
+                bool all = true;
+                for (int c = 0; c < chunks && all; ++c) {
+                    m.hints.emplace_back();
+                    if (!zc_hint_setup(g->params, S->zc_seed, m.layer[(size_t) c], m.w[(size_t) c], m.hints.back())) {
+                        all = false;
+                        break;
+                    }
+                    m.hints.back().set_expand_budget((size_t) S->zc_expand_mb * 1024ull * 1024ull);
+                    zc_layer_params lp;
+                    if (!zc_derive(m.hints.back(), m.w[(size_t) c], rows, 4, lp) || lp.x_abs_max() < 127) all = false;
+                }
+                ok = all;
+                if (!ok) m.hints.clear();
+            }
+        }
+        m.gain = std::max(1, m.gain >> 1); // the loop leaves one past the accepted value
+        if (!ok) {
+            GGML_ABORT("dark-pouw: no (weight gain, chunk count) gives %s a zc window that admits |x| = 127 at %zu rows (K=%lld)",
+                       ws[i]->name, rows, (long long) m.we->w.k);
+        }
+        m.setup_ms = now_ms() - t0;
+        S->zc_setup_ms += m.setup_ms;
+    }
+    // every member searched independently: the group runs with the heaviest chunk count
+    g->chunks = 1;
+    for (const zc_member & m : g->members) g->chunks = std::max(g->chunks, m.chunks);
+    g->chunk_k = g->k / g->chunks;
+    // members that stopped at fewer chunks re-split to the group count (the heavier count only tightens their
+    // windows: more, smaller chunks bound less of each row at once)
+    for (size_t i = 0; i < g->members.size(); ++i) {
+        zc_member & m = g->members[i];
+        if (m.chunks == g->chunks) continue;
+        std::vector<int8_t> full;
+        full.reserve((size_t) (m.we->w.k * m.we->w.n));
+        for (int c = 0; c < m.chunks; ++c) full.insert(full.end(), m.w[(size_t) c].w.begin(), m.w[(size_t) c].w.end());
+        zc_split_weight(full, m.we->w.k, m.we->w.n, g->chunks, m.w);
+        m.chunks = g->chunks;
+        m.layer.assign((size_t) g->chunks, 0);
+        m.hints.clear();
+        for (int c = 0; c < g->chunks; ++c) {
+            m.layer[(size_t) c] = zc_chunk_layer(id, c);
+            m.hints.emplace_back();
+            if (!zc_hint_setup(g->params, S->zc_seed, m.layer[(size_t) c], m.w[(size_t) c], m.hints.back())) {
+                GGML_ABORT("dark-pouw: zc hint setup refused for %s chunk %d", g->wptr_name(i), c);
+            }
+            m.hints.back().set_expand_budget((size_t) S->zc_expand_mb * 1024ull * 1024ull);
+        }
+    }
+    zc_group & ref = *g;
+    S->zc_groups.emplace(id, std::move(g));
+    zc_derive_group(ref, rows); // derives each (member, chunk) with the chunk's common Delta and builds the sketches
+    for (size_t i = 0; i < ref.members.size(); ++i) {
+        const zc_member & m = ref.members[i];
+        fprintf(stderr, "dark-pouw: zc group %llu member %s: chunks=%d gain=%d delta_bits<=%u K=%lld N=%lld (rows<=%zu)\n",
+                (unsigned long long) ref.id, ref.wptr_name(i), m.chunks, m.gain,
+                *std::max_element(ref.delta_bits.begin(), ref.delta_bits.end()),
+                (long long) m.we->w.k, (long long) m.we->w.n, rows);
+    }
+    return ref;
+}
+
+// The front stage of one group-call: the session, one pad per chunk (the input-independent query part), the pure-add
+// online step against each chunk's slice of the quantized rows, and the upload CT_S (one per session: every chunk
+// layer reads the same S).
+void zc_front(routed_call & rc, std::vector<std::unique_ptr<routed_call>> & g) {
+    zc_call & c = *rc.zcc;
+    zc_group & grp = *c.grp;
+    const size_t T = rc.T;
+    double t0 = now_ms();
+    c.sess = std::make_unique<zc_session>(grp.params, S->zc_seed, T, draw("zc/session", rc.call));
+    c.pads.resize((size_t) grp.chunks); // zc_pad is move-only: default-construct, precompute_pad moves in
+    c.q.resize((size_t) grp.chunks);
+    for (int chunk = 0; chunk < grp.chunks; ++chunk) {
+        if (!c.sess->precompute_pad(grp.members[0].lps[(size_t) chunk], c.pads[(size_t) chunk])) {
+            GGML_ABORT("dark-pouw: zc pad refused for group %llu chunk %d (row cap or sample cap)",
+                       (unsigned long long) grp.id, chunk);
+        }
+    }
+    S->zc_pad_ms += now_ms() - t0;
+    S->zc_pad_pre += (uint64_t) grp.chunks;
+    t0 = now_ms();
+    c.x8.assign(rc.xi.begin(), rc.xi.end()); // narrow the quantized rows: |xi| <= sup <= 127
+    std::vector<int8_t> xc((size_t) T * (size_t) grp.chunk_k);
+    for (int chunk = 0; chunk < grp.chunks; ++chunk) {
+        // gather the chunk's slice of every row: apply_pad takes the chunk's rows contiguously
+        parallel_for((int64_t) T, [&](int64_t m) {
+            memcpy(&xc[(size_t) m * grp.chunk_k], &c.x8[(size_t) m * grp.k + (size_t) chunk * grp.chunk_k],
+                   (size_t) grp.chunk_k);
+        });
+        if (!c.sess->apply_pad(grp.members[0].lps[(size_t) chunk], c.pads[(size_t) chunk], xc.data(), c.q[(size_t) chunk])) {
+            GGML_ABORT("dark-pouw: zc activation of group %llu chunk %d outside the derived window",
+                       (unsigned long long) grp.id, chunk);
+        }
+    }
+    rc.ms.enc = now_ms() - t0;
+    S->zc_apply_ms += rc.ms.enc;
+    t0 = now_ms();
+    const int cpr = grp.params.ct_per_row(), n = grp.params.ring_n;
+    c.upload.resize(T * (size_t) cpr * n);
+    parallel_for((int64_t) T, [&](int64_t m) {
+        const auto row = c.sess->upload_row((size_t) m);
+        memcpy(&c.upload[(size_t) m * cpr * n], row.data(), row.size() * 8);
+    });
+    S->zc_uploads++;
+    S->zc_sessions++;
+    S->zc_queries += (uint64_t) grp.chunks;
+}
+
+// The miner stage per member: Y = B W with its lift and b* = sum b^ . H^ for the uploaded rows, per chunk.
+void zc_respond(routed_call & rc) {
+    zc_call & c = *rc.zcc;
+    zc_member & m = c.grp->members[rc.zc_member];
+    rc.zresp.assign((size_t) m.chunks, zc_response{});
+    const double t0 = now_ms();
+    for (int chunk = 0; chunk < m.chunks; ++chunk) {
+        if (!zc_respond(m.hints[(size_t) chunk], m.w[(size_t) chunk], c.q[(size_t) chunk], c.upload.data(), c.upload.size(),
+                        rc.zresp[(size_t) chunk])) {
+            GGML_ABORT("dark-pouw: zc miner response refused for %s chunk %d", rc.wt->name, chunk);
+        }
+    }
+    rc.ms.mine = now_ms() - t0;
+    S->zc_mine_ms += rc.ms.mine;
+    ++S->zc_member_calls;
+}
+
+// The settlement stage per member: per chunk the product through the ClientSettledSketch (no read of W or H) and
+// the public mask settlement, both before the RLWE key is read; the chunk products sum to the full row product.
+void zc_settle(routed_call & rc) {
+    zc_call & c = *rc.zcc;
+    zc_member & m = c.grp->members[rc.zc_member];
+    const uint64_t sk_before = c.sess->sk_decryptions();
+    const double t0 = now_ms();
+    rc.z.assign((size_t) rc.T * m.we->w.n, 0);
+    for (int chunk = 0; chunk < m.chunks; ++chunk) {
+        const std::vector<uint64_t> a_prime = zc_public_mask(m.hints[(size_t) chunk], (size_t) rc.T);
+        std::vector<int64_t> part;
+        const bool ok = c.sess->verify_and_decrypt_thin(m.lps[(size_t) chunk], m.sketches[(size_t) chunk],
+                                                        m.hints[(size_t) chunk], c.q[(size_t) chunk], rc.zresp[(size_t) chunk],
+                                                        a_prime, part);
+        S->zc_settles += 2; // the sketch product settlement and the public mask settlement
+        if (!ok) {
+            S->zc_settle_fail += 2;
+            GGML_ABORT("dark-pouw: zero-custodian settlement failed on %s chunk %d (call %llu) before the RLWE key was read",
+                       rc.wt->name, chunk, (unsigned long long) rc.call);
+        }
+        for (size_t i = 0; i < part.size(); ++i) rc.z[i] += part[i];
+    }
+    const double dt = now_ms() - t0;
+    rc.ms.settle = dt;
+    S->zc_settle_ms += dt;
+    S->zc_sk_reads += c.sess->sk_decryptions() - sk_before; // +chunks, and only after each chunk's settlements
+    if (m.gain > 1) {
+        for (int64_t & v : rc.z) v *= m.gain; // exact: the public rescale divides by the same power of two
+    }
+}
+
+void zc_run_group(std::vector<std::unique_ptr<routed_call>> & g) {
+    const size_t n = g.size();
+    for (size_t i = 0; i < n; ++i) g[i]->call = S->calls++; // call numbers in node order, as one-by-one calls take them
+    call_front(*g[0]); // quantization of the shared input; the zc branch stops after it
+    for (size_t i = 1; i < n; ++i) { // the siblings share the quantized rows and the group call below
+        g[i]->xi = g[0]->xi;
+        g[i]->sx = g[0]->sx;
+    }
+    zc_front(*g[0], g);
+    for (size_t i = 0; i < n; ++i) zc_respond(*g[i]);
+    for (size_t i = 0; i < n; ++i) {
+        zc_settle(*g[i]);
+        call_output(*g[i]);
+    }
+}
+
 // 1. int8 rows with exact deterministic Cauchy-Schwarz norm guard (never silently wraps joint_round), then the MLWE
 // front (encryption and commitment). The LPN mask cannot run here in a group: it uses the GPU slot the leader's solve
 // holds, so lpn_front runs after the previous solve is waited for.
@@ -880,15 +1370,40 @@ void call_front(routed_call & rc) {
     std::vector<float> & sx = rc.sx;
     xi.resize((size_t) (T * K));
     sx.resize((size_t) T);
+    const zc_group * zgrp = S->zc ? rc.zcc->grp : nullptr;
     for (int64_t t = 0; t < T; ++t) {
         float amax = 0.0f;
-        for (int64_t q = 0; q < K; ++q) amax = std::max(amax, std::fabs(x[t * K + q]));
+        double l2sq_f = 0.0;
+        for (int64_t q = 0; q < K; ++q) {
+            amax = std::max(amax, std::fabs(x[t * K + q]));
+            l2sq_f += (double) x[t * K + q] * (double) x[t * K + q];
+        }
+        if (zgrp) {
+            // scale to the tightest window of the group: every (member, chunk) layer must admit the row (sup * l1
+            // and the Cauchy-Schwarz l2 bound), so the integer row passes apply_pad's exact check
+            const double rho2 = amax > 0.0f ? l2sq_f / ((double) amax * (double) amax) : 1.0;
+            int64_t sup = 127;
+            for (const zc_win & w : zgrp->win) {
+                if (w.l1 > 0 && (__int128) sup * (__int128) w.l1 > (__int128) w.msg) {
+                    sup = std::min(sup, (int64_t) ((__int128) w.msg / (__int128) w.l1));
+                }
+                const double l2b = std::sqrt(rho2 * (double) w.l2sq);
+                if (w.l2sq > 0 && (double) sup * l2b > (double) w.msg) {
+                    sup = std::min(sup, (int64_t) ((double) w.msg / l2b));
+                }
+            }
+            sup = std::max<int64_t>(sup, 1);
+            sx[t] = amax > 0.0f ? amax / (float) sup : 1.0f;
+            const float inv = 1.0f / sx[t];
+            for (int64_t q = 0; q < K; ++q) {
+                xi[t * K + q] = std::clamp((int32_t) std::lround(x[t * K + q] * inv), (int32_t) -sup, (int32_t) sup);
+            }
+            continue;
+        }
         sx[t] = amax > 0.0f ? amax / 127.0f : 1.0f;
         const float inv = 1.0f / sx[t];
         for (int64_t q = 0; q < K; ++q) xi[t * K + q] = (int32_t) std::lround(x[t * K + q] * inv);
         if (!S->lpn && cp.x_l2_max > 0.0 && !cmlwe_row_admissible(cp, &xi[t * K], K)) {
-            double l2sq_f = 0.0;
-            for (int64_t q = 0; q < K; ++q) l2sq_f += (double) x[t * K + q] * (double) x[t * K + q];
             const float min_sx = (float) (std::sqrt(l2sq_f) / (cp.x_l2_max * 0.985));
             sx[t] = std::max(sx[t], min_sx);
             const float inv2 = 1.0f / sx[t];
@@ -900,9 +1415,10 @@ void call_front(routed_call & rc) {
     }
     rc.ms.quant = now_ms() - t0;
     rc.seal_only = S->nonlin && S->combine_3pc && is_direct_nonlin_producer(rc.wt->name);
-    if (S->lpn) {
-        return;
+    if (S->lpn || S->zc) {
+        return; // the LPN front runs after the leader's solve; the zc front runs in zc_run_group
     }
+    rc.jb_seed_a = draw("cmlwe/seed_a", rc.call);
     mlwe_encrypt(rc);
     mlwe_commit(rc);
 }
@@ -958,9 +1474,19 @@ void call_output(routed_call & rc) {
     const cipher_params & cp = rc.we->cp;
     const double ops = 2.0 * (double) T * K * N;
     for (bucket * b : {&S->by_t[T], &S->by_kind[kind_of(rc.wt->name)]}) {
-        b->bytes_to_miner += (S->lpn ? 12.0 : double(cp.n_planes)) * T * K;
-        b->bytes_from_miner += (S->lpn ? 4.0 : double(cp.n_planes)) * T * N;
-        b->bytes_shares += S->combine_3pc && !rc.seal_only ? 3.0 * T * N * 8 : 0.0;
+        if (S->zc) {
+            // one query per chunk and one upload serve the whole group; every member returns (Y, Z) and b* per chunk
+            const zc_params & zp = rc.zcc->grp->params;
+            const int chunks = rc.zcc->grp->chunks;
+            const double blocks = zp.blocks((int) N);
+            b->bytes_to_miner += rc.zc_member == 0 ? 5.0 * T * K + 8.0 * (double) rc.zcc->upload.size() : 0.0;
+            b->bytes_from_miner += 12.0 * T * N + 8.0 * chunks * T * blocks * zp.ring_n;
+            b->bytes_shares += 0.0;
+        } else {
+            b->bytes_to_miner += (S->lpn ? 12.0 : double(cp.n_planes)) * T * K;
+            b->bytes_from_miner += (S->lpn ? 4.0 : double(cp.n_planes)) * T * N;
+            b->bytes_shares += S->combine_3pc && !rc.seal_only ? 3.0 * T * N * 8 : 0.0;
+        }
         b->calls++;
         b->rows += T;
         b->planes += S->lpn ? 1 : cp.n_planes;
@@ -996,6 +1522,10 @@ void call_deliver(routed_call & rc, ggml_tensor * dst) {
 
 // The calls of one group, in call order (a single call is a group of one).
 void run_group(std::vector<std::unique_ptr<routed_call>> & g) {
+    if (S->zc) {
+        zc_run_group(g);
+        return;
+    }
     const size_t n = g.size();
     call_front(*g[0]);
     if (S->lpn) {
@@ -1063,16 +1593,29 @@ void compute(ggml_tensor * dst, const ggml_tensor * wt, const ggml_tensor * xt, 
         }
     }
     std::vector<std::unique_ptr<routed_call>> g;
+    std::shared_ptr<zc_call> zcc;
+    if (S->zc) {
+        zc_group & grp = zc_ensure_group(ws, T);
+        zcc = std::make_shared<zc_call>();
+        zcc->grp = &grp;
+    }
     for (size_t i = 0; i < ws.size(); ++i) {
         auto rc = std::make_unique<routed_call>();
         rc->t_start = now_ms();
         const double setup_before = S->setup_ms;
         rc->we = &get_weight(ws[i]);
-        rc->setup_in_call = S->lpn ? S->setup_ms - setup_before : 0.0;
+        rc->setup_in_call = (S->lpn || S->zc) ? S->setup_ms - setup_before : 0.0;
         rc->wt = ws[i];
         rc->x = (const float *) xt->data;
         rc->T = T;
         rc->grouped = ws.size() > 1;
+        if (S->zc) {
+            const zc_group & grp = *zcc->grp;
+            const auto me = std::find(grp.wptr.begin(), grp.wptr.end(), (const void *) ws[i]->data);
+            GGML_ASSERT(me != grp.wptr.end() && "dark-pouw: a zc group member is missing from its own group");
+            rc->zc_member = (int) (me - grp.wptr.begin());
+            rc->zcc = zcc;
+        }
         if (i == 0) {
             rc->y = (float *) dst->data;
         } else {
@@ -1117,7 +1660,7 @@ void write_stats() {
         if (c == '"' || c == '\\' || c == '\n') c = ' ';
     }
     std::ostringstream js;
-    js << "{\n  \"scheme\": \"" << (S->lpn ? "lpn" : "mlwe") << "\",\n  \"backend\": \"" << backend << "\",\n  \"security_level\": \""
+    js << "{\n  \"scheme\": \"" << (S->zc ? "rlwe" : S->lpn ? "lpn" : "mlwe") << "\",\n  \"backend\": \"" << backend << "\",\n  \"security_level\": \""
        << (S->sec == security_level::everyday_80 ? "everyday_80" : "standard_128") << "\", \"security_bits\": " << (int) S->sec
        << ", \"L\": " << S->L << ", \"d_lwe_override\": " << S->d_lwe << ", \"route_head\": " << (S->head ? "true" : "false")
        << ", \"threads\": " << n_threads() << ", \"pad\": " << S->pad << ", \"combine\": \"" << (S->combine_3pc ? "3pc" : "client") << "\""
@@ -1187,6 +1730,39 @@ void write_stats() {
         first = false;
     }
     js << "\n  }";
+    if (S->zc) {
+        size_t compact = 0, expanded = 0;
+        uint32_t delta_bits = 0;
+        int chunks = 0;
+        for (const auto & gv : S->zc_groups) {
+            for (uint32_t db : gv.second->delta_bits) delta_bits = std::max(delta_bits, db);
+            chunks = std::max(chunks, gv.second->chunks);
+            for (const zc_member & m : gv.second->members) {
+                for (const zc_hint & h : m.hints) {
+                    compact += h.compact_bytes();
+                    expanded += h.bytes() - h.compact_bytes();
+                }
+            }
+        }
+        js << ",\n  \"zc\": {\"params\": {\"d\": " << S->zc_p.d << ", \"ring_n\": " << S->zc_p.ring_n
+           << ", \"production\": " << (S->zc_p.production ? "true" : "false") << "}"
+           << ", \"sketch_tau\": " << ZC_SKETCH_TAU << ", \"groups\": " << S->zc_groups.size()
+           << ", \"member_calls\": " << S->zc_member_calls << ", \"sessions\": " << S->zc_sessions
+           << ", \"queries\": " << S->zc_queries << ", \"uploads\": " << S->zc_uploads
+           << ", \"settlements\": " << S->zc_settles << ", \"settlement_failures\": " << S->zc_settle_fail
+           << ", \"sk_reads\": " << S->zc_sk_reads << ", \"custodians\": 0"
+           << ", \"delta_bits_max\": " << delta_bits << ", \"chunks_max\": " << chunks
+           << ", \"rebuilds\": " << S->zc_rebuilds
+           << ", \"hint_compact_mb\": " << (double) compact / 1048576.0 << ", \"hint_expanded_mb\": " << (double) expanded / 1048576.0
+           << ", \"ms\": {\"setup\": " << S->zc_setup_ms << ", \"pad_precompute\": " << S->zc_pad_ms
+           << ", \"apply\": " << S->zc_apply_ms << ", \"mine\": " << S->zc_mine_ms << ", \"settle\": " << S->zc_settle_ms
+           << "}}";
+    }
+    if (S->dnl && !S->nonlin) {
+        S->custodian_stats = S->dnl->finish();
+        js << ",\n  \"remote_custodians\": {\"decrypts\": " << S->remote_decrypts
+           << ", \"out_ids\": " << S->remote_out_ids << ", \"in_process_share_triples\": 0}";
+    }
     if (S->nonlin) {
         if (S->dnl) {
             S->custodian_stats = S->dnl->finish();
@@ -1478,6 +2054,28 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
         S->target_bits = env_int("DPW_TARGET_BITS", 20);
         if (S->target_bits < 0 || S->target_bits > 63 || S->L < 1 || S->L > 127) GGML_ABORT("invalid DPW_TARGET_BITS or DPW_L");
         S->pad = env_int("DPW_PAD", SUB);
+        if (const char * v = getenv("DPW_UNMASK")) {
+            if (!strcmp(v, "rlwe")) S->zc = true;
+            else if (strcmp(v, "mlwe")) GGML_ABORT("dark-pouw: DPW_UNMASK=%s must be rlwe or mlwe", v);
+        }
+        if (S->zc) {
+            if (S->lpn) GGML_ABORT("dark-pouw: DPW_UNMASK=rlwe replaces the pipeline; DPW_SCHEME=lpn cannot combine with it");
+            if (S->settle_every == 0) {
+                GGML_ABORT("dark-pouw: the zero-custodian protocol settles before every decryption; DPW_SETTLE=0 is not available with DPW_UNMASK=rlwe");
+            }
+            S->zc_p = S->sec == security_level::everyday_80 ? zc_params::everyday80() : zc_params::standard128();
+            if (const char * v = getenv("DPW_ZC_PARAMS")) {
+                int d = 0, n = 0;
+                if (sscanf(v, "%d,%d", &d, &n) != 2 || d < 8 || d % 8 != 0 || n < 16 || (n & (n - 1)) != 0 || n > ZC_RING_N_MAX) {
+                    GGML_ABORT("dark-pouw: DPW_ZC_PARAMS=%s must be d,n (d a multiple of 8, n a power of two up to %d)", v, ZC_RING_N_MAX);
+                }
+                S->zc_p = zc_params::insecure_test(d, n);
+                fprintf(stderr, "dark-pouw: DPW_ZC_PARAMS=%s overrides the zc parameters: INSECURE, testing only\n", v);
+            }
+            S->zc_expand_mb = env_int("DPW_ZC_EXPAND_MB", 8192);
+            fprintf(stderr, "dark-pouw: zero-custodian RLWE unmasking (d=%d, ring_n=%d, %s), sketch tau=%d, settle before every sk read\n",
+                    S->zc_p.d, S->zc_p.ring_n, S->zc_p.production ? "production" : "INSECURE test parameters", ZC_SKETCH_TAU);
+        }
         S->nonlin = env_int("DPW_NONLIN", 0) != 0;
         S->nonlin_threads = env_int("DPW_NONLIN_THREADS", 2);
         S->nonlin_check_every = env_int("DPW_NONLIN_CHECK", 0);
@@ -1487,6 +2085,15 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
             const char * psk = getenv("DPW_CUSTODIAN_PSK_FILE");
             if (S->custodian_endpoints.size() != 3 || !psk) {
                 GGML_ABORT("dark-pouw: DPW_CUSTODIAN_ENDPOINTS=host0:port0,host1:port1,host2:port2 needs DPW_CUSTODIAN_PSK_FILE");
+            }
+            if (S->zc) {
+                GGML_ABORT("dark-pouw: DPW_UNMASK=rlwe is zero-custodian; DPW_CUSTODIAN_ENDPOINTS serves the MLWE path");
+            }
+            if (S->lpn) {
+                GGML_ABORT("dark-pouw: the remote custodian decrypt (DPD2) serves the Compact-MLWE path; DPW_SCHEME=lpn cannot combine with DPW_CUSTODIAN_ENDPOINTS");
+            }
+            if (S->settle_every != 1) {
+                GGML_ABORT("dark-pouw: the remote custodians verify the settled token before decrypting; DPW_CUSTODIAN_ENDPOINTS needs DPW_SETTLE=1");
             }
             S->custodian_psk_file = psk;
         }
@@ -1515,6 +2122,7 @@ extern "C" __attribute__((visibility("default"))) const llama_mul_mat_hook_i * l
         if (S->pad != SUB && S->pad != R) {
             GGML_ABORT("dark-pouw: DPW_PAD=%d must be %d or %d", S->pad, SUB, R);
         }
+        if (S->zc && S->nonlin) GGML_ABORT("dark-pouw: DPW_NONLIN=1 needs the custodians of the MLWE path; DPW_UNMASK=rlwe has none");
         if (S->lpn && S->nonlin && !S->combine_3pc) GGML_ABORT("sealed LPN outputs require DPW_COMBINE=3pc");
         S->use_gpu = env_int("DPW_GPU", 1) != 0;
         S->overlap = env_int("DPW_OVERLAP", 1) != 0;

@@ -7,6 +7,7 @@
 #pragma once
 
 #include "dark-custodian-channel.h"
+#include "dark-pouw.h"
 
 #include <array>
 #include <cstdint>
@@ -78,6 +79,28 @@ class dnl_client {
 
     // Sends QUIT, collects the custodians' stats JSON objects and waits for the processes.
     std::vector<std::string> finish();
+
+    // ---- remote custodian decryption (DPD2, request magic DPD2): the three custodians' Compact-MLWE partial
+    // decryption and 3PC joint rounding run in the custodian processes, so this process never holds a custodian's
+    // secret key share, partial decryption or (sealed) output share. The masked z values the client relays between
+    // the custodians are uniform: their pads come from streams keyed by a custodian-side mesh secret derived from
+    // the PSK, which this process must not know in a real deployment (the loopback stand-in shares the PSK file).
+    // Asks each custodian to draw its own S_p of a fresh generation (each holds only its own share); `seed` is the
+    // public keygen entropy the parties derive their shares from (the client never expands it into S_p itself).
+    void dpd2_keygen(uint64_t gen, int64_t k, int d, const cipher_params & cp, security_level sec, const digest & seed);
+    // Custodian p's public-key part (A S_p) mod Q of one batch, T x K per party.
+    void dpd2_prep(uint64_t gen, const digest & seed_a, uint64_t batch, int64_t t_tok, int64_t k, int d,
+                   const cipher_params & cp, std::array<std::vector<uint64_t>, 3> & as_mod_q);
+    // Ships the public PTQ1_0 weight once per (gen, digest) so each custodian builds its own U_p = S_p W hints.
+    void dpd2_weight(uint64_t gen, const digest & w_digest, const tern_weight & w);
+    // One remote 3-party decrypt of a settled ciphertext. Sends the public frame, relays the masked z values, and
+    // receives one F_p61 output share per custodian, summed into *z_client as it arrives (never stored as a
+    // triple). Sealed outputs (out_id) stay at their custodian for later nonlinear routing.
+    bool dpd2_decrypt(uint64_t gen, const digest & w_digest, const digest & seed_a, uint64_t batch, int64_t t_tok,
+                      int64_t k, int64_t n, const cipher_params & cp, uint64_t m_bias, const digest & a_digest,
+                      const std::vector<uint64_t> & b_q, const std::vector<int64_t> & y_c, const digest & nonce,
+                      bool sealed, uint64_t out_id, std::vector<int64_t> * z_client);
+    uint64_t dpd2_bytes_sent() const { return bytes_sent; }
 
     dnl_op_stat stat[5];
     uint64_t bytes_sent = 0, bytes_recv = 0, mac_checked_outputs = 0, sealed_share_calls = 0;

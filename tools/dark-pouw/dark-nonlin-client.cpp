@@ -537,4 +537,172 @@ void dnl_client::soft_max(const float * s, const uint8_t * masked, int64_t rows,
     soft_max_shares(s_sh, masked, rows, len, out_shares, y_opt);
 }
 
+// ---------------------------------------------------------------- remote custodian decryption (DPD2)
+
+namespace {
+
+constexpr uint8_t DPD2_GEN = 1, DPD2_PREP = 2, DPD2_WGT = 3, DPD2_DEC = 4, DPD2_ZRL = 5, DPD2_GETS = 6;
+constexpr size_t DPD2_CHUNK = 16u << 20;
+
+void put_digest(std::vector<uint8_t> & b, const digest & d) { b.insert(b.end(), d.begin(), d.end()); }
+void put_i64(std::vector<uint8_t> & b, int64_t v) { put_u64(b, (uint64_t) v); }
+
+digest get_digest(const uint8_t * p) {
+    digest d;
+    memcpy(d.data(), p, 32);
+    return d;
+}
+
+} // namespace
+
+void dnl_client::dpd2_keygen(uint64_t gen, int64_t k, int d, const cipher_params & cp, security_level sec,
+                            const digest & seed) {
+    std::vector<uint8_t> m = {'D', 'P', 'D', '2', DPD2_GEN};
+    put_u64(m, gen);
+    put_i64(m, k);
+    put_u64(m, (uint64_t) d);
+    put_u32(m, (uint32_t) cp.n_planes);
+    put_u64(m, cp.q);
+    put_u64(m, cp.delta);
+    put_u32(m, (uint32_t) sec);
+    put_digest(m, seed);
+    for (int p = 0; p < 3; ++p) {
+        links[(size_t) p]->send(m);
+    }
+    for (int p = 0; p < 3; ++p) {
+        const auto r = links[(size_t) p]->recv_frame();
+        GGML_ASSERT(r.size() == 3 && !memcmp(r.data(), "OKG", 3)); // each custodian drew only its own S_p
+    }
+}
+
+void dnl_client::dpd2_prep(uint64_t gen, const digest & seed_a, uint64_t batch, int64_t t_tok, int64_t k, int d,
+                           const cipher_params & cp, std::array<std::vector<uint64_t>, 3> & as_mod_q) {
+    std::vector<uint8_t> m = {'D', 'P', 'D', '2', DPD2_PREP};
+    put_u64(m, gen);
+    put_digest(m, seed_a);
+    put_u64(m, batch);
+    put_i64(m, t_tok);
+    put_i64(m, k);
+    put_u64(m, (uint64_t) d);
+    put_u32(m, (uint32_t) cp.n_planes);
+    put_u64(m, cp.q);
+    for (int p = 0; p < 3; ++p) {
+        links[(size_t) p]->send(m);
+        const auto r = links[(size_t) p]->recv_frame();
+        GGML_ASSERT(r.size() == 11 + 8 * (size_t) t_tok * (size_t) k && !memcmp(r.data(), "OKP", 3));
+        as_mod_q[(size_t) p].resize((size_t) (t_tok * k));
+        memcpy(as_mod_q[(size_t) p].data(), r.data() + 11, 8 * (size_t) (t_tok * k));
+    }
+}
+
+void dnl_client::dpd2_weight(uint64_t gen, const digest & w_digest, const tern_weight & w) {
+    const size_t blocks_bytes = (size_t) (w.n * (w.k / R)) * PTQ1_BLOCK_BYTES;
+    const size_t q_bytes = w.q.size();
+    size_t off = 0;
+    do {
+        const size_t len = std::min(DPD2_CHUNK, blocks_bytes - off);
+        std::vector<uint8_t> m = {'D', 'P', 'D', '2', DPD2_WGT};
+        put_u64(m, gen);
+        put_digest(m, w_digest);
+        put_i64(m, w.k);
+        put_i64(m, w.n);
+        put_u64(m, (uint64_t) blocks_bytes);
+        put_u64(m, (uint64_t) off);
+        put_u64(m, (uint64_t) len); // block bytes in this frame (the rest of the payload is q + row_scale)
+        put_u64(m, (uint64_t) q_bytes);
+        m.insert(m.end(), (const uint8_t *) w.blocks + off, (const uint8_t *) w.blocks + off + len);
+        if (off == 0 && q_bytes) {
+            m.insert(m.end(), (const uint8_t *) w.q.data(), (const uint8_t *) w.q.data() + q_bytes);
+            m.insert(m.end(), (const uint8_t *) w.row_scale.data(), (const uint8_t *) w.row_scale.data() + w.row_scale.size() * sizeof(float));
+        }
+        for (int p = 0; p < 3; ++p) links[(size_t) p]->send(m);
+        for (int p = 0; p < 3; ++p) {
+            const auto r = links[(size_t) p]->recv_frame();
+            GGML_ASSERT(r.size() == 3 && !memcmp(r.data(), "OKW", 3));
+        }
+        off += len;
+    } while (off < blocks_bytes);
+}
+
+bool dnl_client::dpd2_decrypt(uint64_t gen, const digest & w_digest, const digest & seed_a, uint64_t batch, int64_t t_tok,
+                              int64_t k, int64_t n, const cipher_params & cp, uint64_t m_bias, const digest & a_digest,
+                              const std::vector<uint64_t> & b_q, const std::vector<int64_t> & y_c, const digest & nonce,
+                              bool sealed, uint64_t out_id, std::vector<int64_t> * z_client) {
+    const size_t len = (size_t) t_tok * (size_t) n;
+    GGML_ASSERT(b_q.size() == (size_t) t_tok * (size_t) k && y_c.size() == len);
+    uint32_t db = 0;
+    while ((1ULL << db) < cp.delta) ++db;
+    std::vector<uint8_t> m = {'D', 'P', 'D', '2', DPD2_DEC};
+    put_u64(m, gen);
+    put_digest(m, w_digest);
+    put_digest(m, seed_a);
+    put_u64(m, batch);
+    put_i64(m, t_tok);
+    put_i64(m, k);
+    put_i64(m, n);
+    put_u64(m, cp.q);
+    put_u32(m, db);
+    put_u64(m, m_bias);
+    put_digest(m, a_digest);
+    put_digest(m, nonce);
+    m.push_back(sealed ? 1 : 0);
+    put_u64(m, out_id);
+    m.insert(m.end(), (const uint8_t *) b_q.data(), (const uint8_t *) b_q.data() + b_q.size() * 8);
+    for (int64_t v : y_c) put_i64(m, v);
+    for (int p = 0; p < 3; ++p) links[(size_t) p]->send(m);
+    // round 1: each custodian's masked partial z_p (uniform: the pads come from its mesh-keyed streams)
+    std::array<std::vector<uint64_t>, 3> z;
+    for (int p = 0; p < 3; ++p) {
+        const auto r = links[(size_t) p]->recv_frame();
+        GGML_ASSERT(r.size() == 8 * len + 11 && !memcmp(r.data(), "OKZ", 3));
+        z[(size_t) p].resize(len);
+        memcpy(z[(size_t) p].data(), r.data() + 11, 8 * len);
+    }
+    // relay the other two z values to each custodian; it answers with its F_p61 output share (or a sealed ack)
+    std::array<std::vector<uint64_t>, 3> share;
+    std::array<bool, 3> got_ack = {};
+    for (int p = 0; p < 3; ++p) {
+        std::vector<uint8_t> r = {'D', 'P', 'D', '2', DPD2_ZRL};
+        put_u64(r, out_id);
+        for (int o = 0; o < 3; ++o) {
+            if (o == p) continue;
+            r.insert(r.end(), (const uint8_t *) z[(size_t) o].data(), (const uint8_t *) z[(size_t) o].data() + 8 * len);
+        }
+        links[(size_t) p]->send(r);
+    }
+    for (int p = 0; p < 3; ++p) {
+        const auto r = links[(size_t) p]->recv_frame();
+        if (sealed) {
+            GGML_ASSERT(r.size() == 3 && !memcmp(r.data(), "OKS", 3)); // the share stays at custodian p
+            got_ack[(size_t) p] = true;
+            continue;
+        }
+        GGML_ASSERT(r.size() == 8 * len + 11 && !memcmp(r.data(), "OKF", 3));
+        share[(size_t) p].resize(len);
+        memcpy(share[(size_t) p].data(), r.data() + 11, 8 * len);
+    }
+    if (sealed) {
+        return got_ack[0] && got_ack[1] && got_ack[2];
+    }
+    // sum the shares as they are read back, one at a time: this process never holds the triple
+    GGML_ASSERT(z_client != nullptr);
+    z_client->assign(len, 0);
+    bool in_window = true;
+    for (int p = 0; p < 3; ++p) {
+        for (size_t i = 0; i < len; ++i) {
+            (*z_client)[i] = padd((*z_client)[i], share[(size_t) p][i]);
+        }
+        share[(size_t) p].clear(); // drop each party's share right after folding it in
+        share[(size_t) p].shrink_to_fit();
+    }
+    for (size_t i = 0; i < len; ++i) {
+        const uint64_t s = (*z_client)[i];
+        const int64_t v = s > P61_PRIME / 2 ? (int64_t) s - (int64_t) P61_PRIME : (int64_t) s;
+        in_window &= v >= -(int64_t) m_bias && v <= (int64_t) m_bias;
+        (*z_client)[i] = v;
+    }
+    share = {};
+    return in_window;
+}
+
 } // namespace dpw

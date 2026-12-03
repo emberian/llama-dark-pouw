@@ -30,6 +30,10 @@ constexpr uint32_t PRIMES[9] = {251, 241, 239, 233, 229, 227, 223, 211, 199};
 
 void keccak_p12(uint64_t st[25]);
 
+// Fast shift-add reductions of a 128-bit value mod P61_PRIME and mod M61 (no division).
+uint64_t reduce_p61_u128(unsigned __int128 x);
+uint64_t reduce_m61_u128(unsigned __int128 x);
+
 struct field_stream {
     uint64_t st[25];
     uint8_t  buf[RATE];
@@ -356,6 +360,17 @@ int min_secure_d_lwe(int n_planes, security_level sec = security_level::standard
 // d >= min_secure_d_lwe(n_planes, sec); larger d is always allowed), else the reason it is refused.
 std::string cmlwe_d_lwe_refusal(int d, int n_planes, security_level sec = security_level::standard_128);
 
+// Per-party operations for the remote-custodian path (DPD2): the client process holds none of the three custodians'
+// secret material; each custodian daemon holds exactly its own.
+// Custodian `party`'s packed ternary share S_p (the per-party body of cmlwe_keygen under the caller's gen id).
+void cmlwe_keygen_party(int party, int64_t k, int d, const cipher_params & cp, const digest & seed,
+                        security_level sec, uint64_t gen, std::vector<uint8_t> & st_packed);
+// The public A rows of one batch, T x d in [0, Q) (the remote-custodian client builds its prep from these).
+void cmlwe_expand_a_public(const digest & seed_a, uint64_t batch, int64_t t_tok, int d, uint64_t q, std::vector<uint64_t> & a);
+// Custodian `party`'s public-key part for one batch: (A S_p) mod Q, T x K (the answer to a DPD2 PREP request).
+void cmlwe_party_as_mod_q(const std::vector<uint8_t> & st_packed, int64_t k, int d, const cipher_params & cp,
+                          const digest & seed_a, uint64_t batch, int64_t t_tok, std::vector<uint64_t> & out);
+
 struct cmlwe_key {
     int      d = 0;
     int64_t  k = 0;
@@ -367,6 +382,7 @@ struct cmlwe_key {
     uint64_t rows_used = 0;
     uint64_t batches = 0;
     uint64_t gen = 0;
+    bool remote_gen = false; // DPW_CUSTODIAN_ENDPOINTS: S_p lives at the custodians, st_packed stays empty here
     size_t bytes() const { return st_packed[0].size() + st_packed[1].size() + st_packed[2].size(); }
 };
 // Refuses (returns false, key left empty with d = 0 so cmlwe_encrypt refuses it too) any (d, cp.n_planes) pair
@@ -393,6 +409,13 @@ struct cmlwe_hints {
 using hint_gemm_fn = std::function<bool(const int8_t * s_chunk, int64_t d_cnt, std::vector<int32_t> & out)>;
 void cmlwe_precompute_hints(const cmlwe_key & key, const tern_weight & w, cmlwe_hints & hints,
                             bool pack_i16 = false, const hint_gemm_fn * gpu_gemm = nullptr);
+// Custodian `party`'s hint U_p = S_p W as a single-party cmlwe_hints (compact int16 + int32 outliers).
+void cmlwe_precompute_hints_party(const std::vector<uint8_t> & st_packed, int64_t k, int d, const tern_weight & w,
+                                  int party, uint64_t gen, cmlwe_hints & out);
+// Custodian `party`'s partial decryption -(A U_p) mod Q, T x N (the core of a DPD2 DECRYPT response).
+void cmlwe_party_neg_au(const uint64_t * a, int d, int64_t t_tok, uint64_t q, const cmlwe_hints & party_hints,
+                        int party, std::vector<uint64_t> & out);
+
 
 // Input-independent precomputation of (A, A S_p mod Q, -(A U_p) mod Q) from (seed_a, batch) before X arrives.
 struct cmlwe_enc_prep {
@@ -452,6 +475,11 @@ struct joint_round {
     uint64_t offset() const { return m_bias * delta() + delta() / 4; }
     int64_t msg_max() const { return (int64_t) ((h - delta() / 2) / delta()) - (int64_t) m_bias; }
     std::array<uint64_t, 3> round_entry(size_t idx, const uint64_t u[3], field_stream & stq, field_stream & stp) const;
+    // Distributed slices (the DPD2 remote custodians): every party consumes the same per-block streams in the same
+    // order. mask_z() returns party p's masked partial z_p = u_p + pad_p (uniform, safe to relay through the
+    // client); share() turns the relayed z triple into party p's F_p61 output share. sum_p share == the message.
+    uint64_t mask_z(int party, size_t idx, const uint64_t u_p, field_stream & stq) const;
+    uint64_t share(int party, size_t idx, const uint64_t z[3], field_stream & stq, field_stream & stp) const;
 };
 // Per-64-entry dealer streams of the crate's distributed decryption ("cmlwe_dist_qpt6_blk" / "cmlwe_dist_po2_blk").
 void joint_round_streams(const digest & mask_seed, uint64_t blk, field_stream & stq, field_stream & stp);

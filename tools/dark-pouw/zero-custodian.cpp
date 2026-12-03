@@ -230,24 +230,119 @@ digest zc_weight::w_digest() const {
 std::vector<uint64_t> zc_hint::eval_row(const uint64_t * ct_row) const {
     const int n = params.ring_n;
     const int nb = params.blocks((int) n_cols);
+    // expand every block first (caller thread, so each expansion itself runs on the pool), then compute in parallel
+    std::vector<std::shared_ptr<const std::vector<uint64_t>>> hbs((size_t) nb);
+    for (int j = 0; j < nb; ++j) hbs[(size_t) j] = block_ptr(j);
     std::vector<uint64_t> out((size_t) nb * n, 0);
-    parallel_for(nb, [&](int64_t j) { dot_slots(out.data() + (size_t) j * n, ct_row, block((int) j), (size_t) params.ct_per_row(), n); });
+    parallel_for(nb, [&](int64_t j) {
+        dot_slots(out.data() + (size_t) j * n, ct_row, hbs[(size_t) j]->data(), (size_t) params.ct_per_row(), n);
+    });
     return out;
 }
 
+int64_t zc_hint::at(int64_t row, int64_t col) const {
+    GGML_ASSERT(row >= 0 && row < params.d && col >= 0 && col < n_cols);
+    const int8_t * dg = dig.data() + ((size_t) col * (size_t) params.d + (size_t) row) * ZC_GADGET_T;
+    int64_t v = 0;
+    for (int t = ZC_GADGET_T - 1; t >= 0; --t) v = (v << 8) + dg[t];
+    return v;
+}
+
+size_t zc_hint::bytes() const {
+    std::lock_guard<std::mutex> lk(mu);
+    return dig.size() + cached_bytes;
+}
+
+void zc_hint::reset() {
+    std::lock_guard<std::mutex> lk(mu);
+    blocks.clear();
+    lru.clear();
+    cached_bytes = 0;
+    dig.clear();
+    dig.shrink_to_fit();
+    hint_digest = digest{};
+    w_digest = digest{};
+    k = 0;
+    n_cols = 0;
+    layer = 0;
+    params = zc_params{};
+    seed = digest{};
+}
+
+void zc_hint::set_expand_budget(size_t bytes) {
+    std::lock_guard<std::mutex> lk(mu);
+    budget_bytes = bytes;
+    while (cached_bytes > budget_bytes && !lru.empty()) {
+        const int j = lru.front();
+        lru.pop_front();
+        const auto it = blocks.find(j);
+        cached_bytes -= 8 * it->second->size();
+        blocks.erase(it);
+    }
+}
+
+std::shared_ptr<std::vector<uint64_t>> zc_hint::expand(int j) const {
+    const int n = params.ring_n, d = params.d;
+    const int64_t cols = std::min<int64_t>(n_cols - (int64_t) j * n, n);
+    auto out = std::make_shared<std::vector<uint64_t>>((size_t) params.ct_per_row() * n, 0);
+    const auto ntt = zc_ntt::for_degree(n);
+    parallel_for(d, [&](int64_t dd) {
+        uint64_t * o = out->data() + (size_t) dd * ZC_GADGET_T * n;
+        for (int u = 0; u < (int) cols; ++u) {
+            const int8_t * dg = dig.data() + (((size_t) j * n + (size_t) u) * (size_t) d + (size_t) dd) * ZC_GADGET_T;
+            for (int kk = 0; kk < ZC_GADGET_T; ++kk) o[(size_t) kk * n + u] = res_q(dg[kk]);
+        }
+        for (int kk = 0; kk < ZC_GADGET_T; ++kk) {
+            ntt->forward(o + (size_t) kk * n);
+            for (int i = 0; i < n; ++i) o[(size_t) kk * n + i] = zc_to_mont(o[(size_t) kk * n + i]);
+        }
+    });
+    return out;
+}
+
+std::shared_ptr<const std::vector<uint64_t>> zc_hint::block_ptr(int j) const {
+    std::lock_guard<std::mutex> lk(mu);
+    const auto it = blocks.find(j);
+    if (it != blocks.end()) {
+        for (auto q = lru.begin(); q != lru.end(); ++q) {
+            if (*q == j) {
+                lru.erase(q);
+                break;
+            }
+        }
+        lru.push_back(j);
+        return it->second;
+    }
+    auto blk = expand(j);
+    while (cached_bytes + 8 * blk->size() > budget_bytes && !lru.empty() && lru.front() != j) {
+        const int evict = lru.front();
+        lru.pop_front();
+        const auto e = blocks.find(evict);
+        cached_bytes -= 8 * e->second->size();
+        blocks.erase(e);
+    }
+    if (cached_bytes + 8 * blk->size() > budget_bytes) {
+        return blk; // a block larger than the whole budget is streamed: expanded, used, not cached
+    }
+    cached_bytes += 8 * blk->size();
+    lru.push_back(j);
+    const std::shared_ptr<const std::vector<uint64_t>> pin = blk;
+    blocks.emplace(j, std::move(blk));
+    return pin;
+}
+
 bool zc_hint_setup(const zc_params & p, const digest & seed, uint64_t layer, const zc_weight & w, zc_hint & out) {
-    const int d = p.d, n = p.ring_n;
+    const int d = p.d;
     if (w.k <= 0 || w.n <= 0 || (int64_t) w.w.size() != w.k * w.n) return false;
     int wmax = 0;
     for (int8_t v : w.w) wmax = std::max(wmax, std::abs((int) v));
-    // |A_c W| <= H5 K wmax must stay inside int64 and inside P61/2 (product settlement)
-    if ((double) ZC_H5 * (double) w.k * wmax * 2.0 >= (double) P61_PRIME) return false;
-    out = zc_hint{};
+    // |A_c W| <= H5 K wmax must stay inside int64 (the centered residue and the int32 lift quotient)
+    if ((double) ZC_H5 * (double) w.k * wmax * 2.0 >= 9.0e18) return false;
+    out.reset();
     out.params = p; out.seed = seed; out.layer = layer; out.k = w.k; out.n_cols = w.n;
     out.w_digest = w.w_digest();
     const std::vector<uint64_t> a = zc_expand_lwe_a(seed, layer, d, (int) w.k);
-    std::vector<int64_t> z_unused;
-    out.h_c.assign((size_t) d * w.n, 0);
+    std::vector<int64_t> h_c((size_t) d * w.n, 0);
     // exact H = A_c W over Z, reduced to the centered residue mod Q5
     parallel_for(d, [&](int64_t dd) {
         std::vector<int64_t> acc((size_t) w.n, 0);
@@ -256,24 +351,15 @@ bool zc_hint_setup(const zc_params & p, const digest & seed, uint64_t layer, con
             const int8_t * wr = w.w.data() + (size_t) kk * w.n;
             for (int64_t c = 0; c < w.n; ++c) acc[c] += av * (int64_t) wr[c];
         }
-        for (int64_t c = 0; c < w.n; ++c) out.h_c[(size_t) dd * w.n + c] = center_q5(reduce_q5(acc[c]));
+        for (int64_t c = 0; c < w.n; ++c) h_c[(size_t) dd * w.n + c] = center_q5(reduce_q5(acc[c]));
     });
-    const auto ntt = zc_ntt::for_degree(n);
-    const int blocks = p.blocks((int) w.n);
-    const size_t row_len = (size_t) p.ct_per_row() * n;
-    out.data.assign((size_t) blocks * row_len, 0);
-    parallel_for((int64_t) blocks * d, [&](int64_t idx) {
-        const int j = (int) (idx / d), dd = (int) (idx % d);
-        uint64_t * o = out.data.data() + (size_t) j * row_len + (size_t) dd * ZC_GADGET_T * n;
-        const int cols = (int) std::min<int64_t>(w.n - (int64_t) j * n, n);
-        for (int u = 0; u < cols; ++u) {
-            int8_t dig[ZC_GADGET_T];
-            zc_signed_digits(out.h_c[(size_t) dd * w.n + (size_t) j * n + u], dig);
-            for (int kk = 0; kk < ZC_GADGET_T; ++kk) o[(size_t) kk * n + u] = res_q(dig[kk]);
-        }
-        for (int kk = 0; kk < ZC_GADGET_T; ++kk) {
-            ntt->forward(o + (size_t) kk * n);
-            for (int i = 0; i < n; ++i) o[(size_t) kk * n + i] = zc_to_mont(o[(size_t) kk * n + i]);
+    // compact signed base-2^8 digits, layout [(col * d + row) * T + t]: each block's columns are contiguous
+    out.dig.assign((size_t) w.n * (size_t) d * ZC_GADGET_T, 0);
+    parallel_for(w.n, [&](int64_t c) {
+        for (int dd = 0; dd < d; ++dd) {
+            int8_t dg[ZC_GADGET_T];
+            zc_signed_digits(h_c[(size_t) dd * w.n + c], dg);
+            memcpy(out.dig.data() + ((size_t) c * (size_t) d + (size_t) dd) * ZC_GADGET_T, dg, ZC_GADGET_T);
         }
     });
     ts h(ds::FREIVALDS);
@@ -283,8 +369,10 @@ bool zc_hint_setup(const zc_params & p, const digest & seed, uint64_t layer, con
     p.absorb(h);
     h.absorb_u64((uint64_t) w.k).absorb_u64((uint64_t) w.n);
     absorb_digest(h, out.w_digest);
-    h.absorb(out.h_c.data(), 8 * out.h_c.size());
+    h.absorb(h_c.data(), 8 * h_c.size());
     out.hint_digest = h.digest_out();
+    volatile int64_t * hc = h_c.data();
+    for (size_t i = 0; i < h_c.size(); ++i) hc[i] = 0;
     return true;
 }
 
@@ -434,13 +522,16 @@ bool zc_settle_mask(const zc_hint & hint, size_t rows, const std::vector<digest>
     };
 
     const int chunks = (cpr + R_CHUNK - 1) / R_CHUNK;
+    // expand every block first so the chunk tasks read cached tables (see zc_hint::eval_row)
+    std::vector<std::shared_ptr<const std::vector<uint64_t>>> hbs((size_t) blocks);
+    for (int j = 0; j < blocks; ++j) hbs[(size_t) j] = hint.block_ptr(j);
     struct chunk_res { std::vector<uint64_t> lhs; std::vector<digest> leaves; bool ok = true; };
     std::vector<chunk_res> per((size_t) chunks);
     parallel_for(chunks, [&](int64_t c) {
         const int r0 = (int) c * R_CHUNK, r1 = std::min(cpr, r0 + R_CHUNK), len = r1 - r0;
         std::vector<uint64_t> hv((size_t) PROBES * len * n, 0);
         for (int j = 0; j < blocks; ++j) {
-            const uint64_t * hb = hint.block(j) + (size_t) r0 * n;
+            const uint64_t * hb = hbs[(size_t) j]->data() + (size_t) r0 * n;
             for (int l = 0; l < PROBES; ++l) {
                 const uint64_t vj = v[(size_t) l * blocks + j];
                 uint64_t * dst = hv.data() + (size_t) l * len * n;
@@ -550,13 +641,39 @@ std::vector<uint64_t> zc_session::upload_row(size_t m) const {
     return row;
 }
 
-bool zc_session::encrypt(const zc_layer_params & lp, const int8_t * x, zc_query & q) {
-    if (!(lp.params == p) || lp.seed != seed) return false;
-    const int d = p.d;
+// ------------------------------------------------------------- pad (the input-independent query part)
+
+zc_pad::~zc_pad() { erase(); }
+zc_pad::zc_pad(zc_pad && o) noexcept { *this = std::move(o); }
+zc_pad & zc_pad::operator=(zc_pad && o) noexcept {
+    if (this != &o) {
+        erase();
+        layer_digest = o.layer_digest;
+        layer = o.layer;
+        rows = o.rows;
+        k = o.k;
+        b_mask = std::move(o.b_mask);
+        o.layer_digest = digest{};
+        o.layer = 0;
+        o.rows = 0;
+        o.k = 0;
+    }
+    return *this;
+}
+void zc_pad::erase() {
+    volatile uint64_t * v = b_mask.data();
+    for (size_t i = 0; i < b_mask.size(); ++i) v[i] = 0;
+    b_mask.clear();
+    layer_digest = digest{};
+    layer = 0;
+    rows = 0;
+    k = 0;
+}
+
+static bool zc_window_ok(const zc_layer_params & lp, const int8_t * x, size_t rows) {
     const int64_t k = lp.k;
     const __int128 window = lp.msg_abs_max;
-    if (rows_ > lp.max_rows) return false;
-    for (size_t m = 0; m < rows_; ++m) {
+    for (size_t m = 0; m < rows; ++m) {
         __int128 sup = 0, l2sq = 0;
         for (int64_t c = 0; c < k; ++c) {
             const int v = std::abs((int) x[m * k + c]);
@@ -565,16 +682,27 @@ bool zc_session::encrypt(const zc_layer_params & lp, const int8_t * x, zc_query 
         }
         if (sup * (__int128) lp.col_l1_max > window && l2sq * (__int128) lp.col_l2sq_max > window * window) return false;
     }
+    return true;
+}
+
+bool zc_session::precompute_pad(const zc_layer_params & lp, zc_pad & out) {
+    if (!(lp.params == p) || lp.seed != seed || rows_ > lp.max_rows) return false;
+    const int d = p.d;
+    const int64_t k = lp.k;
     if (std::find(used_layers.begin(), used_layers.end(), lp.layer) != used_layers.end()) return false; // LayerReused
-    if (columns_used + (uint64_t) k > ZC_SESSION_COLUMN_CAP) return false;                                // SampleCap
+    if (columns_used + (uint64_t) k > ZC_SESSION_COLUMN_CAP) return false;                              // SampleCap
     used_layers.push_back(lp.layer);
     columns_used += (uint64_t) k;
 
     const std::vector<uint64_t> a = zc_expand_lwe_a(seed, lp.layer, d, (int) k);
-    q = zc_query{};
-    q.layer = lp.layer; q.rows = rows_; q.k = k;
-    q.b.assign(rows_ * (size_t) k, 0);
+    zc_pad pad;
+    pad.layer_digest = lp.dig();
+    pad.layer = lp.layer;
+    pad.rows = rows_;
+    pad.k = k;
+    pad.b_mask.assign(rows_ * (size_t) k, 0);
     parallel_for((int64_t) rows_, [&](int64_t m) {
+        // |S A| <= D * Q5 < 2^52
         std::vector<int64_t> acc((size_t) k, 0);
         for (int dd = 0; dd < d; ++dd) {
             const int sv = s[(size_t) m * d + dd];
@@ -590,11 +718,51 @@ bool zc_session::encrypt(const zc_layer_params & lp, const int8_t * x, zc_query 
         field_stream st = h.reader();
         for (int64_t c = 0; c < k; ++c) {
             const uint32_t t = st.next_mod(4);
-            const int e = t == 0 ? 1 : t == 1 ? -1 : 0;
-            q.b[(size_t) m * k + c] = reduce_q5((__int128) acc[c] + e + (__int128) lp.delta() * x[(size_t) m * k + c]);
+            const int e = t == 0 ? 1 : t == 1 ? -1 : 0; // +-1 with probability 1/4 each
+            pad.b_mask[(size_t) m * k + c] = reduce_q5((__int128) acc[c] + e);
         }
     });
+    out = std::move(pad);
     return true;
+}
+
+bool zc_session::apply_pad(const zc_layer_params & lp, zc_pad & pad, const int8_t * x, zc_query & q) const {
+    if (pad.layer_digest != lp.dig() || pad.layer != lp.layer || !(lp.params == p) || lp.seed != seed) {
+        pad.erase();
+        return false;
+    }
+    if (pad.rows != rows_ || pad.k != lp.k) {
+        pad.erase();
+        return false;
+    }
+    const bool ok = zc_window_ok(lp, x, rows_);
+    if (!ok) {
+        pad.erase();
+        return false;
+    }
+    // Delta * |x| < 2^36 * 2^7, far inside the reduction range
+    const __int128 delta = (__int128) lp.delta();
+    q = zc_query{};
+    q.layer = lp.layer;
+    q.rows = rows_;
+    q.k = lp.k;
+    q.b.resize(rows_ * (size_t) lp.k);
+    parallel_for((int64_t) rows_, [&](int64_t m) {
+        for (int64_t c = 0; c < lp.k; ++c) {
+            const size_t i = (size_t) m * lp.k + c;
+            q.b[i] = reduce_q5((__int128) pad.b_mask[i] + delta * (__int128) x[i]);
+        }
+    });
+    pad.erase();
+    return true;
+}
+
+bool zc_session::encrypt(const zc_layer_params & lp, const int8_t * x, zc_query & q) {
+    if (!(lp.params == p) || lp.seed != seed || rows_ > lp.max_rows) return false;
+    if (!zc_window_ok(lp, x, rows_)) return false;
+    zc_pad pad;
+    if (!precompute_pad(lp, pad)) return false;
+    return apply_pad(lp, pad, x, q);
 }
 
 // Freivalds over F_p61: B_c (W v) == (Y + Q5 Z) v for two independent probes bound to (context, B, Y, Z, W).
@@ -651,7 +819,30 @@ bool zc_session::verify_and_decrypt(const zc_layer_params & lp, const zc_weight 
     if (!settle_product(b_c, rows_, w, resp, ctx)) return false; // product relation, before the key is read
     const std::vector<uint64_t> a_prime = zc_public_mask(hint, rows_);
     if (!zc_settle_mask(hint, rows_, up_digests, [&](size_t m, int r, uint64_t * o) { upload_poly(m, r, o); }, a_prime, resp.b_star, ctx)) return false;
+    return decrypt_settled(lp, resp, a_prime, out);
+}
 
+bool zc_session::verify_and_decrypt_thin(const zc_layer_params & lp, zc_client_sketch & sketch, const zc_hint & hint,
+                                         const zc_query & q, const zc_response & resp, const std::vector<uint64_t> & a_prime,
+                                         std::vector<int64_t> & out) const {
+    if (hint.hint_digest != lp.hint_digest || hint.w_digest != lp.w_digest || sketch.layer_digest != lp.dig() ||
+        sketch.w_digest != lp.w_digest || sketch.hint_digest != lp.hint_digest || !(lp.params == p) || lp.seed != seed ||
+        lp.layer != q.layer || q.rows != rows_ || q.k != lp.k) return false;
+    ts cx(ds::FREIVALDS);
+    absorb_lit(cx, "dark-pouw/zc/query/cpp/v1");
+    absorb_digest(cx, lp.dig());
+    cx.absorb_u64(rows_);
+    const digest ctx = cx.digest_out();
+    std::vector<int64_t> b_c(q.b.size());
+    for (size_t i = 0; i < b_c.size(); ++i) b_c[i] = center_q5(q.b[i]);
+    if (!sketch.settle(lp, b_c, rows_, resp.y5, resp.z)) return false; // product relation via the sketch, no read of W or H
+    if (a_prime.size() != rows_ * (size_t) p.blocks((int) lp.n_cols) * p.ring_n) return false;
+    if (!zc_settle_mask(hint, rows_, up_digests, [&](size_t m, int r, uint64_t * o) { upload_poly(m, r, o); }, a_prime, resp.b_star, ctx)) return false;
+    return decrypt_settled(lp, resp, a_prime, out);
+}
+
+bool zc_session::decrypt_settled(const zc_layer_params & lp, const zc_response & resp, const std::vector<uint64_t> & a_prime,
+                                 std::vector<int64_t> & out) const {
     // both relations settled: the RLWE key is read only from here
     ++sk_decs;
     const int n = p.ring_n, blocks = p.blocks((int) lp.n_cols);
@@ -678,6 +869,259 @@ bool zc_session::verify_and_decrypt(const zc_layer_params & lp, const zc_weight 
             out[m * lp.n_cols + col] = fl;
         }
     });
+    return true;
+}
+
+// ---------------------------------------------------------------- client sketch of the product settlement
+
+namespace {
+
+constexpr uint64_t ZC_M61 = (1ull << 61) - 1;
+inline uint64_t m61_of_i128(__int128 v) {
+    if (v >= 0) {
+        return reduce_m61_u128((unsigned __int128) v);
+    }
+    const uint64_t r = reduce_m61_u128((unsigned __int128) (-v));
+    return r == 0 ? 0 : ZC_M61 - r;
+}
+inline uint64_t m61_add(uint64_t a, uint64_t b) { const uint64_t s = a + b; return s >= ZC_M61 ? s - ZC_M61 : s; }
+inline uint64_t p61_of_i128(__int128 v) {
+    if (v >= 0) {
+        return reduce_p61_u128((unsigned __int128) v);
+    }
+    const uint64_t r = reduce_p61_u128((unsigned __int128) (-v));
+    return r == 0 ? 0 : P61_PRIME - r;
+}
+inline uint64_t p61_add(uint64_t a, uint64_t b) { const uint64_t s = a + b; return s >= P61_PRIME ? s - P61_PRIME : s; }
+
+inline uint64_t fp_of_i64_p61(int64_t v) {
+    const uint64_t m = (uint64_t) (v < 0 ? -(__int128) v : (__int128) v) % P61_PRIME;
+    return v < 0 && m ? P61_PRIME - m : m;
+}
+
+} // namespace
+
+void zc_client_sketch::bounds(const zc_layer_params & lp, uint64_t & z_max, unsigned __int128 & total) {
+    const unsigned __int128 l1 = lp.col_l1_max;
+    const unsigned __int128 zmax = ((unsigned __int128) ZC_H5 * (l1 + 1)) / (unsigned __int128) ZC_Q5 + 1;
+    z_max = (uint64_t) zmax;
+    total = (unsigned __int128) ZC_H5 * l1 + (unsigned __int128) ZC_H5 + (unsigned __int128) ZC_Q5 * zmax;
+}
+
+zc_client_sketch::~zc_client_sketch() { erase(); }
+zc_client_sketch::zc_client_sketch(zc_client_sketch && o) noexcept { *this = std::move(o); }
+zc_client_sketch & zc_client_sketch::operator=(zc_client_sketch && o) noexcept {
+    if (this != &o) {
+        erase();
+        layer_digest = o.layer_digest;
+        w_digest = o.w_digest;
+        hint_digest = o.hint_digest;
+        k = o.k;
+        n_cols = o.n_cols;
+        d = o.d;
+        key = o.key;
+        v_w = std::move(o.v_w);
+        v_w_m = std::move(o.v_w_m);
+        v_w_q5 = std::move(o.v_w_q5);
+        v_r = std::move(o.v_r);
+        v_h = std::move(o.v_h);
+        dual = o.dual;
+        retired = o.retired;
+        o.erase();
+    }
+    return *this;
+}
+void zc_client_sketch::erase() {
+    volatile uint8_t * kb = key.data();
+    for (size_t i = 0; i < key.size(); ++i) kb[i] = 0;
+    volatile uint64_t * a = v_w.data();
+    for (size_t i = 0; i < v_w.size(); ++i) a[i] = 0;
+    volatile uint64_t * b = v_w_m.data();
+    for (size_t i = 0; i < v_w_m.size(); ++i) b[i] = 0;
+    volatile uint64_t * c = v_h.data();
+    for (size_t i = 0; i < v_h.size(); ++i) c[i] = 0;
+    volatile uint64_t * d2 = v_w_q5.data();
+    for (size_t i = 0; i < v_w_q5.size(); ++i) d2[i] = 0;
+    volatile uint64_t * e2 = v_r.data();
+    for (size_t i = 0; i < v_r.size(); ++i) e2[i] = 0;
+    v_w.clear();
+    v_w_m.clear();
+    v_w_q5.clear();
+    v_r.clear();
+    v_h.clear();
+    retired = true;
+}
+
+size_t zc_client_sketch::state_bytes() const { return (v_w.size() + v_w_m.size() + v_w_q5.size() + v_r.size() + v_h.size()) * 8; }
+
+// R row-major [col][probe], integers below P61 (so the same R serves the p61 and the M61 check and CRT applies).
+static void zc_sketch_probes(const digest & key, const digest & layer_digest, int64_t n_cols, std::vector<uint64_t> & r) {
+    ts h(ds::FREIVALDS);
+    absorb_lit(h, "dark-pouw/zc/client-sketch/cpp/v1");
+    absorb_digest(h, key);
+    absorb_digest(h, layer_digest);
+    field_stream st = h.reader();
+    r.resize((size_t) n_cols * ZC_SKETCH_TAU);
+    for (auto & v : r) v = st.next_below(P61_PRIME);
+}
+
+bool zc_client_sketch::build(const zc_layer_params & lp, const zc_weight & w, const zc_hint & hint, const digest & probe_key,
+                             zc_client_sketch & out) {
+    if (w.k != lp.k || w.n != lp.n_cols || w.w_digest() != lp.w_digest || hint.hint_digest != lp.hint_digest ||
+        hint.w_digest != lp.w_digest || hint.k != lp.k || hint.n_cols != lp.n_cols || hint.layer != lp.layer) {
+        return false;
+    }
+    uint64_t z_max = 0;
+    unsigned __int128 total = 0;
+    bounds(lp, z_max, total);
+    if (z_max > 0x7fffffff) return false;
+    // passing probes conclude B_c W - (Y + Q5 Z) == 0 only while |B_c W - (Y + Q5 Z)| < p61, or < p61 * M61 when dual
+    if (total >= ((unsigned __int128) P61_PRIME * ZC_M61) / 2) return false;
+    zc_client_sketch sk;
+    sk.layer_digest = lp.dig();
+    sk.w_digest = lp.w_digest;
+    sk.hint_digest = lp.hint_digest;
+    sk.k = lp.k;
+    sk.n_cols = lp.n_cols;
+    sk.d = lp.params.d;
+    sk.key = probe_key;
+    sk.dual = total >= (unsigned __int128) P61_PRIME;
+    zc_sketch_probes(sk.key, sk.layer_digest, lp.n_cols, sk.v_r);
+    const std::vector<uint64_t> & r = sk.v_r;
+    const int64_t k = lp.k, n = lp.n_cols;
+    sk.v_w.assign((size_t) k * ZC_SKETCH_TAU, 0);
+    sk.v_w_q5.assign((size_t) k * ZC_SKETCH_TAU, 0);
+    if (sk.dual) sk.v_w_m.assign((size_t) k * ZC_SKETCH_TAU, 0);
+    // V_W = W R per prime: |w| <= 127 and each probe < 2^61, so chunks of 32 columns stay below 2^126
+    parallel_for(k, [&](int64_t kk) {
+        const int8_t * wr = w.w.data() + (size_t) kk * n;
+        for (int l = 0; l < ZC_SKETCH_TAU; ++l) {
+            __int128 acc_p = 0, acc_m = 0, acc_q5 = 0;
+            for (int64_t c0 = 0; c0 < n; c0 += 32) {
+                const int64_t c1 = std::min(n, c0 + 32);
+                __int128 part = 0;
+                for (int64_t c = c0; c < c1; ++c) part += (__int128) wr[c] * (__int128) r[(size_t) c * ZC_SKETCH_TAU + (size_t) l];
+                acc_p += (int64_t) p61_of_i128(part);
+                if (sk.dual) acc_m += (int64_t) m61_of_i128(part);
+                acc_q5 += (int64_t) reduce_q5(part);
+            }
+            sk.v_w[(size_t) kk * ZC_SKETCH_TAU + (size_t) l] = p61_of_i128(acc_p);
+            if (sk.dual) sk.v_w_m[(size_t) kk * ZC_SKETCH_TAU + (size_t) l] = m61_of_i128(acc_m);
+            sk.v_w_q5[(size_t) kk * ZC_SKETCH_TAU + (size_t) l] = reduce_q5(acc_q5);
+        }
+    });
+    // V_H = h_c R mod Q5 from the hint's centered matrix (|h_c| < 2^41, chunks of 64 columns stay below 2^108)
+    sk.v_h.assign((size_t) sk.d * ZC_SKETCH_TAU, 0);
+    parallel_for(sk.d, [&](int64_t dd) {
+        for (int l = 0; l < ZC_SKETCH_TAU; ++l) {
+            __int128 acc = 0;
+            for (int64_t c0 = 0; c0 < n; c0 += 64) {
+                const int64_t c1 = std::min(n, c0 + 64);
+                __int128 part = 0;
+                for (int64_t c = c0; c < c1; ++c) part += (__int128) hint.at(dd, c) * (__int128) r[(size_t) c * ZC_SKETCH_TAU + (size_t) l];
+                acc += (int64_t) reduce_q5(part);
+            }
+            sk.v_h[(size_t) dd * ZC_SKETCH_TAU + (size_t) l] = reduce_q5(acc);
+        }
+    });
+    if (!sk.check_hint_binding(lp)) return false;
+    volatile uint8_t * kb = sk.key.data();
+    for (size_t i = 0; i < sk.key.size(); ++i) kb[i] = 0; // R exists only as v_r now; nothing regenerates it
+    out = std::move(sk);
+    return true;
+}
+
+bool zc_client_sketch::check_hint_binding(const zc_layer_params & lp) const {
+    if (retired || layer_digest != lp.dig() || k != lp.k || d != lp.params.d) return false;
+    const std::vector<uint64_t> a = zc_expand_lwe_a(lp.seed, lp.layer, d, (int) k);
+    // A_c V_W_Q5 == V_H mod Q5: centered A_c below 2^41, V_W_Q5 below 2^41, chunks of 64 below 2^88
+    std::vector<uint64_t> want((size_t) d * ZC_SKETCH_TAU, 0);
+    parallel_for(d, [&](int64_t dd) {
+        for (int l = 0; l < ZC_SKETCH_TAU; ++l) {
+            __int128 acc = 0;
+            for (int64_t c0 = 0; c0 < k; c0 += 64) {
+                const int64_t c1 = std::min(k, c0 + 64);
+                __int128 part = 0;
+                for (int64_t c = c0; c < c1; ++c) {
+                    part += (__int128) center_q5(a[(size_t) dd * k + c]) * (__int128) v_w_q5[(size_t) c * ZC_SKETCH_TAU + (size_t) l];
+                }
+                acc += (int64_t) reduce_q5(part);
+            }
+            want[(size_t) dd * ZC_SKETCH_TAU + (size_t) l] = reduce_q5(acc);
+        }
+    });
+    return want == v_h;
+}
+
+bool zc_client_sketch::settle(const zc_layer_params & lp, const std::vector<int64_t> & b_c, size_t rows,
+                              const std::vector<int64_t> & y5, const std::vector<int32_t> & z) {
+    if (retired) return false;
+    if (layer_digest != lp.dig()) {
+        erase();
+        return false;
+    }
+    uint64_t z_max = 0;
+    unsigned __int128 total = 0;
+    bounds(lp, z_max, total);
+    const int64_t k = lp.k, n = lp.n_cols;
+    const bool shape_ok = (int64_t) b_c.size() == (int64_t) rows * k && (int64_t) y5.size() == (int64_t) rows * n &&
+                          (int64_t) z.size() == (int64_t) rows * n && rows <= lp.max_rows;
+    if (!shape_ok) {
+        erase();
+        return false;
+    }
+    for (int64_t v : y5) {
+        if ((uint64_t) std::llabs(v) > ZC_H5) {
+            erase();
+            return false;
+        }
+    }
+    for (int32_t v : z) {
+        if ((uint64_t) std::llabs((int64_t) v) > z_max) {
+            erase();
+            return false;
+        }
+    }
+    const std::vector<uint64_t> & r = v_r;
+    bool ok = true;
+    parallel_for((int64_t) rows * ZC_SKETCH_TAU, [&](int64_t task) {
+        const size_t m = (size_t) (task / ZC_SKETCH_TAU);
+        const int l = (int) (task % ZC_SKETCH_TAU);
+        // B_c V_W mod p61 (and M61 when dual): operands reduced first, chunks of 4 stay below 2^124
+        uint64_t lhs_p = 0, lhs_m = 0;
+        for (int64_t c0 = 0; c0 < k; c0 += 4) {
+            const int64_t c1 = std::min(k, c0 + 4);
+            __int128 part = 0, part_m = 0;
+            for (int64_t c = c0; c < c1; ++c) {
+                const int64_t b = b_c[(size_t) m * k + c];
+                part += (__int128) fp_of_i64_p61(b) * (__int128) v_w[(size_t) c * ZC_SKETCH_TAU + (size_t) l];
+                if (dual) {
+                    const uint64_t bm = (uint64_t) (b < 0 ? -(__int128) b : (__int128) b) % ZC_M61;
+                    part_m += (__int128) (b < 0 && bm ? ZC_M61 - bm : bm) * (__int128) v_w_m[(size_t) c * ZC_SKETCH_TAU + (size_t) l];
+                }
+            }
+            lhs_p = p61_add(lhs_p, p61_of_i128(part));
+            if (dual) lhs_m = m61_add(lhs_m, m61_of_i128(part_m));
+        }
+        // (Y + Q5 Z) R: each entry reduced mod the prime before the product
+        uint64_t rhs_p = 0, rhs_m = 0;
+        for (int64_t c0 = 0; c0 < n; c0 += 4) {
+            const int64_t c1 = std::min(n, c0 + 4);
+            __int128 part_p = 0, part_m = 0;
+            for (int64_t c = c0; c < c1; ++c) {
+                const __int128 t = (__int128) y5[(size_t) m * n + c] + (__int128) ZC_Q5 * (__int128) z[(size_t) m * n + c];
+                part_p += (__int128) p61_of_i128(t) * (__int128) r[(size_t) c * ZC_SKETCH_TAU + (size_t) l];
+                if (dual) part_m += (__int128) m61_of_i128(t) * (__int128) r[(size_t) c * ZC_SKETCH_TAU + (size_t) l];
+            }
+            rhs_p = p61_add(rhs_p, p61_of_i128(part_p));
+            if (dual) rhs_m = m61_add(rhs_m, m61_of_i128(part_m));
+        }
+        if (lhs_p != rhs_p || (dual && lhs_m != rhs_m)) ok = false;
+    });
+    if (!ok) {
+        erase();
+        return false;
+    }
     return true;
 }
 
