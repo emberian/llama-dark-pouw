@@ -1,53 +1,99 @@
-> [!NOTE]
-> **This is `llama-dark-pouw`** (branch **`dark-pouw`** on [`emberian/llama-dark-pouw`](https://github.com/emberian/llama-dark-pouw/tree/dark-pouw), forked from the PrismML `llama.cpp` `prism` line). It adds **Dark-PoUW**: encrypted proof-of-useful-work inference where untrusted GPU miners execute real `PTQ1_0` ternary model matmuls over masked activations without ever seeing the prompt, verified before decryption on **Apple Silicon Metal**, **Linux Mesa RADV Vulkan**, and **CPU (AVX-VNNI / AArch64 NEON)**.
->
-> **What ships in `tools/dark-pouw/` (bit-exact with [`emberian/hfhss`](https://github.com/emberian/hfhss)):**
-> - **Single-plane exact `M31` `LPN-PoUW` (`--scheme lpn` / `DPW_SCHEME=lpn`)**: Multiplies signed 8-bit activations against registered `PTQ1_0` weights over `GF(2^31 - 1)` with GPU-resident mask expansion, decoded-shared-memory sparse-parity correction, GPU slab preparation, tiled 3-limb `GL(128, M31)` mining, and GPU rank-128 denoise (zero lattice rounding, zero 5/6-plane CRT lift, zero sample-count rekey schedule on honest calls), pair-coheld pre-unmask settlement (`< 2^-123`), sibling-projection CPU/GPU pipeline overlap (`DPW_OVERLAP=1`, bit-exact against serial `DPW_OVERLAP=0` via `tools/dark-pouw/test-lpn-overlap-parity.sh`; the Vulkan driver leaves the chunked solve in flight with `gpu_lpn_solve_and_denoise_begin`/`_end`), and `15.82 GiB` total hint cache across all `401/401` Bonsai-27B weights (vs `59.3 GiB` for 3-custodian `Standard128` MLWE). CPU, Metal, and Vulkan (scalar + packed-dot; all 25 SPIR-V shaders `spirv-val` clean, zero ACO VGPR spills on RDNA3.5, chunked against AMDGPU TDR, and live-verified bit-exact on Metal, MoltenVK, and AMD Radeon Strix Halo RADV RDNA3.5) match the Rust `mine_lpn_cpu` reference bit-for-bit.
-> - **Multi-plane Compact-MLWE (`--scheme mlwe` default, `Standard128` default / `Everyday80` opt-in)**: Per-weight 2-bit packed ternary keys, parallel 3-custodian encryption noise sampling, deterministic Cauchy-Schwarz/Holder activation bounds (sub-Gaussian Bernstein tails strictly on i.i.d. LWE noise), GPU-native compact `int16` hints, sibling-projection CPU/GPU pipeline overlap (`DPW_OVERLAP=1`), branchless aligned rolled-Keccak ticket mining (`dpw_mine.comp` / `dark-pouw.metal`), multi-scale `block_admissible` structural rank checks (`full >= 127`, all 12 off-diagonal `32x32 >= 24`, multi-scale Kronecker `16x16 >= 12`), and pre-decrypt GPU `dpw_lift` + branchless lazily-reduced zero-spill `dpw_settle_probe` (`p61 x M61` `<= 2^-180` under `Standard128`; 2-probe `p61` `<= 2^-121.9` under `Everyday80` with auto `M61` fallback).
-> - **Sealed 3-custodian nonlinear layers (`DPW_NONLIN=1`, `dark-nonlin-client.cpp`)**: Lifts settled shares into additive `Fp61` shares and routes `RMS_NORM`, `SILU`, `SWIGLU`, and `SOFT_MAX` across three separate `dark_custodiand` OS processes over `DNL2` / `MAC2` authenticated frames without reconstructing cleartext activations at the client.
->
-> **Measured Metal & Vulkan Benchmarks (`Ternary-Bonsai-2.5-27B`, [`DARK_POUW_ARCHITECTURE.md`](DARK_POUW_ARCHITECTURE.md)):**
->
-> | Workload & Hardware | Scheme / Profile | Measured Result | Verification / Notes |
-> | --- | --- | ---: | --- |
-> | **RADV RX 6750 XT single-plane `ffn_gate` (`5120x17408`, `T=2048`)** | MLWE Vulkan `dpw_mine` | **`61.87 ms` (`11.80 TOPS`)** | Faster than stock `ggml` Vulkan (`66.26 ms`); `ffn_down` `62.80 ms` (`11.63 TOPS`) |
-> | **RADV RX 6750 XT full 64-layer Bonsai-27B MTP (`DPW_SETTLE=1`)** | `Standard128` (6pl, `D=2560`) | **`13.19 s/tok`** (`2.08x` vs `27.44 s`) | `3,627/3,627` tiles & pre-decrypt settlements pass (`68.4%` MTP, `0.800%` mean `rel_err`) |
-> | **RADV RX 6750 XT Layer-0 `T=4` MTP (`DPW_VERIFY_TILES=1 DPW_SETTLE=1`)** | `Std128` / `Ev80 L=16` / `Ev80 L=1` | **`77.13` / `63.82` / `59.12 ms`** | Settle `13.83` / `9.01` / `9.53 ms` per call; bit-exact vs CPU |
-> | **AMD Radeon Strix Halo (RADV RDNA3.5, Mesa 26.0.8) `LPN` (`5120x17408`)** | `Standard128`, `T=64/128/256/512` | **`76.6` / `148.8` / `310.0` / `601.9 ms`** | `0` ACO VGPR spills, zero TDR, bit-exact vs CPU; denoise `17.0` / `32.4` / `38.9` / `46.2 ms`, GPU mask `125.4` / `218.8` / `381.4` / `737.9 ms` (`5120x1280`: `27.2` / `43.3` / `47.9` / `56.7 ms`) |
-> | **AMD Radeon Strix Halo (RADV RDNA3.5, Mesa 26.0.8) `MLWE` (`5120x17408`)** | `Standard128` 6pl, `T=64/128/256/512` | **`32.1` / `18.8` / `31.3` / `57.8 ms/pl`** | `192.4` / `113.1` / `187.9` / `346.7 ms` 6-plane mine; GPU denoise `18.9` / `30.8` / `36.7` / `39.3 ms/pl`; stock `ggml` Vulkan `14.7` / `31.6` / `28.4` / `38.9 ms` |
-> | **Apple M2 Max Metal `LPN` vs `MLWE` (`T=16`, `Standard128`)** | `5120x17408` / `17408x5120` / `5120x34816` | **`27.6` / `33.5` / `53.6 ms`** | **`6.60x`** / **`9.11x`** / **`6.52x`** faster GPU mine than 6-plane MLWE; GPU mask `28.9` / `31.2` / `56.6 ms` (`11x-12x` vs CPU) |
-> | **Apple M2 Max Metal `LPN` vs `MLWE` (`T=512`, `Standard128`)** | `5120x17408` / `17408x5120` / `5120x34816` | **`694.3` / `703.2` / `1385.7 ms`** | **`1.85x`** / **`2.08x`** / **`1.85x`** faster GPU mine than 6-plane MLWE; GPU mask `325` / `326` / `603 ms` (`26x-58x` vs CPU), denoise `55` / `56` / `109 ms` (`32x-34x`) |
-> | **Apple M2 Max Metal `LPN` (`T=2048`, `Standard128`)** | `5120x17408` / `17408x5120` / `5120x34816` | **`2762` / `2860` / `5535 ms`** | **`1.83x`** faster than 6-plane MLWE (`5050 ms` on `5120x17408`); GPU mask `1.30` / `1.50` / `2.60 s`, rank-128 denoise `83` / `63` / `165 ms` |
-> | **Apple M2 Max Metal full 64-layer Bonsai-27B MTP (`DPW_SETTLE=1`)** | `Everyday80` (`L=16`, 5pl, `D=1472`) | **`351.51 ms/call`** (`100%` cached) | `2,416/2,416` pass, `1.848%` mean `rel_err`, `401/401` weights in `11.37 GiB/custodian` |
-> | **Apple M2 Max real 27B GGUF `DPW_SCHEME=lpn DPW_NONLIN=1`** | Sealed LPN + 3-proc nonlin | **`3,068,928` MAC-auth elems** | Exact greedy token match (`xml`), `0` rekeys; SiLU test `128` outputs `max_abs_err = 0.000090` |
->
-> **Build & Verify in 3 Commands:**
-> ```sh
-> # 1. Build with Metal (macOS) or Vulkan (Linux: -DGGML_VULKAN=ON, needs glslc)
-> cmake -B build -DGGML_METAL=ON -DLLAMA_DARK_POUW=ON && cmake --build build -j8
->
-> # 2. Run bit-exact CPU/GPU LPN-PoUW & Compact-MLWE verification + negative tamper tests
-> build/bin/llama-dark-pouw-test --lpn-gpu
->
-> # 3. Run zero-download synthetic LPN vs MLWE benchmark (128-bit or --security 80)
-> build/bin/llama-dark-pouw-bench --scheme lpn --synthetic 5120x17408,17408x5120,5120x34816 --security 128 -T 16,64 --no-cpu
-> ```
->
-> **Honest Scope & Threat-Model Boundaries:**
-> - **In-process linear custodians vs separate nonlinear daemons:** In `libdark-pouw-hook`, the 3 linear custodian roles currently execute inside the hook process, while `DPW_NONLIN=1` launches 3 separate `dark_custodiand` OS processes. Multi-host custodian separation lives in [`dreggference`](https://github.com/emberian/dreggference) (`dreggference-node`).
-> - **Profile & scaling trade-offs:** `Standard128` (`>= 149.5b` cl / `>= 134.8b` qu MLWE; `>= 178.2b` ISD LPN) is the default; `Everyday80` (`>= 88.8b` cl / `>= 80.2b` qu MLWE; `>= 127.8b` ISD LPN) is explicit opt-in (`DPW_SECURITY=80`). On Apple M2 Max Metal, GPU-resident single-plane `LPN` outperforms 6-plane `MLWE` across `T = 16..2048`. On AMD Radeon Strix Halo (RADV RDNA3.5, Mesa 26.0.8) at `5120x17408`, single-plane `LPN` beats 6-plane `Standard128` `MLWE` on GPU mine at `T = 64` (`2.51x`) and combined mine+denoise through `T = 256` (`5.1x-6.7x` faster GPU denoise, `3.75x` smaller hint cache), while 6-plane `MLWE` has higher raw `dot4` mine throughput at `T >= 128` (`DARK_POUW_ARCHITECTURE.md`).
-> - **Push hygiene:** This fork tracks upstream `llama.cpp` on `origin` and publishes Dark-PoUW exclusively on remote `ember` branch `dark-pouw`.
->
-> **Constellation:**
-> [`dreggference`](https://github.com/emberian/dreggference) ([Explorer](https://emberian.github.io/dreggference/)) |
-> [`hfhss`](https://github.com/emberian/hfhss) ([Live Verifier](https://emberian.github.io/hfhss/)) |
-> **`llama-dark-pouw`** |
-> [`dsig-v2`](https://github.com/emberian/dsig-v2) ([Overview](https://emberian.github.io/dsig-v2/)) |
-> [`panzk`](https://github.com/emberian/panzk) ([Overview](https://emberian.github.io/panzk/)) |
-> [`qsag`](https://github.com/emberian/qsag) ([Overview](https://emberian.github.io/qsag/)) |
-> [`keygate`](https://github.com/emberian/keygate)
->
-> Everything below is the upstream README.
+# llama-dark-pouw
+
+[![License](https://img.shields.io/badge/license-MIT-38bdf8?style=flat-square)](LICENSE)
+
+Fork of PrismML's [`llama.cpp`](https://github.com/PrismML-Eng/llama.cpp) (`prism` line, published on [`emberian/llama-dark-pouw`](https://github.com/emberian/llama-dark-pouw/tree/dark-pouw)) adding **Dark-PoUW** encrypted proof-of-useful-work inference over ternary (`PTQ1_0`) weights. Untrusted GPU workers evaluate masked linear projections without seeing activations, and every product settles against registered weights before decryption on **Apple Silicon Metal**, **Linux Mesa RADV Vulkan**, and **CPU (AVX-VNNI / AArch64 NEON)**, bit-exact with [`hfhss`](https://github.com/emberian/hfhss).
+
+- **Architecture, protocol details & full tables:** [`DARK_POUW_ARCHITECTURE.md`](DARK_POUW_ARCHITECTURE.md)
+- **Hook & kernel sources:** [`tools/dark-pouw/`](tools/dark-pouw/)
+
+Both `Compact-MLWE` and `LPN-PoUW` support **`Standard128`** (`DPW_SECURITY=128`, default here) and **`Everyday80`** (`DPW_SECURITY=80`, opt-in).
+
+## Constructions
+
+### GPU-Resident Exact `M31` `LPN-PoUW` (`DPW_SCHEME=lpn` / `--scheme lpn`)
+Multiplies signed 8-bit activations against registered `PTQ1_0` weights directly over `GF(2^31 - 1)` with zero lattice rounding, zero multi-plane CRT lift, and no honest-call rekey schedule:
+- **End-to-end GPU pipeline (`dark-pouw.metal`, `lpn_*.comp`):** Keeps `L^T`, `L^T W`, `Wprobe`, and packed `PTQ1_0` weights resident in VRAM for GPU mask expansion, decoded-shared-memory sparse-parity correction, slab prep, tiled 3-limb `GL(128, M31)` mining, and rank-128 exact denoise. All 25 Vulkan SPIR-V variants (`dot4` Vulkan 1.3 + scalar Vulkan 1.2/1.3) pass `spirv-val` with **0 ACO VGPR spills** on RDNA3.5 and chunked dispatch preventing AMDGPU TDR timeouts, matching CPU `mine_lpn_cpu` bit-for-bit across Metal, MoltenVK, and AMD Radeon Strix Halo RADV.
+- **Sibling CPU/GPU overlap (`DPW_OVERLAP=1`) & hint footprint:** Pipelines consecutive projections sharing an input (`attn_qkv`+`attn_gate`, `ffn_gate`+`ffn_up`) via `gpu_lpn_solve_and_denoise_begin`/`_end` on Vulkan (`tools/dark-pouw/test-lpn-overlap-parity.sh` verifies bit-exact parity with `DPW_OVERLAP=0`). Pair-coheld settlement gives `< 2^-123` false-accept, and total 401-weight 27B hint cache is **`15.82 GiB`** (vs `59.3 GiB` for 3-custodian `Standard128` MLWE).
+
+### Multi-Plane `Compact-MLWE` (`DPW_SCHEME=mlwe`, default)
+Per-weight 2-bit packed ternary keys, parallel 3-custodian encryption noise sampling, deterministic Cauchy–Schwarz/Hölder activation bounds (Bernstein tails strictly on i.i.d. LWE noise), GPU-native compact `int16` hints, `DPW_OVERLAP=1` sibling CPU/GPU pipelining, branchless aligned rolled-Keccak ticket mining (`dpw_mine.comp` / `dark-pouw.metal`), multi-scale `block_admissible` structural rank checks (`128×128 >= 127`, all 12 off-diagonal `32×32 >= 24`, multi-scale Kronecker `16×16 >= 12`), and pre-decrypt GPU `dpw_lift` + zero-spill `dpw_settle_probe` (`p61 × M61` `<= 2^-180` under `Standard128`; 2-probe `p61` `<= 2^-121.9` under `Everyday80` with automatic `M61` fallback).
+
+### Zero-Custodian RLWE (`DPW_UNMASK=rlwe`, `zero-custodian.{h,cpp}`)
+Routes hooked `PTQ1_0` projections through a zero-custodian RLWE pipeline inside the `DPW_OVERLAP` group structure: one `zc_session` and one `CT_S` upload per sibling group shared across every member and `K`-chunk (`precompute_pad`/`apply_pad` split, generic across `K ∈ {5120, 6144, 10240, 17408}` and `N <= 248,320`), compact `5 * D` B/col signed-digit streaming hints under the `DPW_ZC_EXPAND_MB` LRU budget, and **`ClientSettledSketch`** (`TAU = 17`, `A_c V_W_Q5 == V_H mod Q5`, **`~0.12 ms` (`< 0.2 ms`)** thin settle at `K = 5120`, structurally counted `sk_reads == settlements / 2`). Verified end-to-end on 27B layer 0 (`tools/dark-pouw/test-rlwe-e2e.sh`: 70 calls, 14 sibling groups, 3,136 settlements, exact greedy token match against plain and MLWE).
+
+### Miner-Blind Remote TCP Custodians (`DPW_CUSTODIAN_ENDPOINTS`, `DPD2` & `DPW_NONLIN=1`)
+`DPW_CUSTODIAN_ENDPOINTS=h0:p0,h1:p1,h2:p2` with `DPW_CUSTODIAN_PSK_FILE` moves Compact-MLWE keygen (`GEN`), `(A S_p) mod Q` prep (`PREP`), weight registration (`WEIGHT`), and `DEC`+`ZRL` 3PC joint rounding across three remote custodian processes over `DPD2` encrypted/authenticated TCP frames (`dark-custodian-channel.{h,cpp}`, `dark-nonlin-client.cpp`). The hook holds an empty key struct, custodians verify the settlement digest before decrypting, and outputs either fold one `F_p61` share at a time or remain sealed at custodians by `out_id` (`llama-dark-pouw-test-custodian-tcp` and `tools/dark-pouw/test-miner-blind-e2e.sh` verify bit-exact parity with in-process 3PC). With `DPW_NONLIN=1`, sealed `RMS_NORM`, `SILU`, `SWIGLU`, and `SOFT_MAX` execute across three `dark_custodiand` processes over `DNL2`/`MAC2` frames.
+
+## Measured Benchmarks
+
+All figures below come from `Ternary-Bonsai-2.5-27B` runs recorded in [`DARK_POUW_ARCHITECTURE.md`](DARK_POUW_ARCHITECTURE.md).
+
+| Workload & Hardware | Scheme / Profile | Measured Result | Verification / Notes |
+| --- | --- | ---: | ---: |
+| RX 6750 XT `ffn_gate` (`5120×17408`, `T=2048`) | MLWE Vulkan `dpw_mine` | **`61.87 ms` (`11.80 TOPS`)** | Stock `ggml` Vulkan: `66.26 ms` (`ffn_down` `62.80 ms` / `11.63 TOPS`) |
+| RX 6750 XT 64-layer Bonsai-27B MTP (`DPW_SETTLE=1`) | `Standard128` (6pl, `D=2560`) | **`13.19 s/tok`** (`2.08×`) | `3,627/3,627` tiles & settlements pass (`68.4%` MTP, `0.800%` `rel_err`) |
+| RTX 3090 Ti + 9950X3D 64-layer MTP (`-t 1 DPW_THREADS=16`) | `Everyday80` (`L=16`, `DPW_SETTLE=1`) | **`5.17 s/tok`** (`1.93×` vs `-t 16`) | Exact greedy match · all tiles & settlements pass |
+| Strix Halo RDNA3.5 (Mesa 26.0.8) `LPN` (`5120×17408`) | `Standard128`, `T=64/128/256/512` | **`76.6 / 148.8 / 310.0 / 601.9 ms`** | `0` ACO VGPR spills · zero TDR · denoise `17.0–46.2 ms` · bit-exact |
+| Strix Halo RDNA3.5 (Mesa 26.0.8) `MLWE` (`5120×17408`) | `Standard128` 6pl, `T=64/128/256/512` | **`32.1 / 18.8 / 31.3 / 57.8 ms/pl`** | `192.4 / 113.1 / 187.9 / 346.7 ms` 6pl · stock `ggml` `14.7–38.9 ms` |
+| Apple M2 Max Metal `LPN` (`5120×17408`, `T=16 / 512 / 2048`) | `Standard128` | **`27.6 / 694.3 / 2,762 ms`** | `6.60× / 1.85× / 1.83×` faster GPU mine than 6pl MLWE · mask `28.9 / 325 / 1,295 ms` |
+| Apple M2 Max Metal 64-layer Bonsai-27B MTP | `Everyday80` (`L=16`, 5pl, `100%` cached) | **`351.51 ms/call`** | `2,416/2,416` pass · `1.848%` `rel_err` · `11.65 GiB/custodian` |
+| Apple M2 Max `DPW_UNMASK=rlwe` (`K=5120`, 27B layer 0) | Zero-custodian RLWE + `ClientSettledSketch` | **`~0.12 ms`** (`< 0.2 ms`) thin settle | `70` calls / `14` groups / `3,136` settlements · exact greedy match |
+| Apple M2 Max 27B GGUF `DPW_SCHEME=lpn DPW_NONLIN=1` | Sealed LPN + 3-proc nonlin | **`3,068,928` MAC-auth elems** | Exact greedy match · `0` rekeys · SiLU `max_abs_err = 0.000090` |
+
+## Run Locally
+
+```sh
+# 1. Build with Metal (macOS) or Vulkan (Linux: -DGGML_VULKAN=ON, needs glslc)
+cmake -B build -DGGML_METAL=ON -DLLAMA_DARK_POUW=ON && cmake --build build -j8
+
+# 2. Verify CPU/GPU LPN-PoUW, Compact-MLWE, zero-custodian RLWE, and remote DPD2 TCP custodians
+build/bin/llama-dark-pouw-test --lpn-gpu && build/bin/llama-dark-pouw-test-zc && build/bin/llama-dark-pouw-test-custodian-tcp
+
+# 3. Run zero-download synthetic LPN benchmark (--security 128 or 80)
+build/bin/llama-dark-pouw-bench --scheme lpn --synthetic 5120x17408,17408x5120,5120x34816 --security 128 -T 16,64 --no-cpu
+```
+
+When loading `libdark-pouw-hook` against a GGUF model, pass `-t 1` with `DPW_THREADS=<cores>` so `ggml` worker threads do not spin-wait against the hook's thread pool. Additional end-to-end scripts: `tools/dark-pouw/test-rlwe-e2e.sh`, `tools/dark-pouw/test-miner-blind-e2e.sh`, and `tools/dark-pouw/test-lpn-overlap-parity.sh`.
+
+## Directory Map (`tools/dark-pouw/`)
+
+| Path | Role |
+| --- | --- |
+| `dark-pouw.{h,cpp}`, `dark-pouw-hook.cpp` | Core `Compact-MLWE` / `LPN-PoUW` protocol, `libdark-pouw-hook` (`DPW_SCHEME`, `DPW_UNMASK`, `DPW_OVERLAP`) |
+| `zero-custodian.{h,cpp}` | Zero-custodian RLWE sessions, `K`-chunked layers, streaming hints, and `< 0.2 ms` `ClientSettledSketch` |
+| `dark-custodian-channel.{h,cpp}`, `dark-nonlin-client.{h,cpp}` | Remote `DPD2` TCP custodian transport and `DPW_NONLIN=1` `DNL2`/`MAC2` client |
+| `dark-pouw-metal.mm`, `dark-pouw.metal`, `dark-pouw-vulkan.cpp`, `*.comp` | Apple Silicon Metal and Vulkan (`dot4` + scalar) kernels for MLWE and LPN |
+| `dark-pouw-bench.cpp`, `test-*.cpp`, `test-*.sh` | Synthetic/GGUF benchmarks, bit-exact GPU/CPU parity suites, and end-to-end scripts |
+
+## Assumptions & Scope
+
+- **Custodian separation & transport:** By default (`DPW_CUSTODIAN_ENDPOINTS` unset), the three linear custodian roles run inside `libdark-pouw-hook`. Setting `DPW_CUSTODIAN_ENDPOINTS` moves Compact-MLWE keygen/hints/decryption (`DPD2`) off-process over a custom TurboSHAKE256 PSK channel (`dark-custodian-channel`, no external review; currently exercised against the 3-process stub custodians in `test-custodian-tcp` / `test-miner-blind-e2e.sh`, while `hfhss`'s `dark_custodiand` uses Unix sockets / X25519+AES-GCM-SIV). `DPW_SCHEME=lpn` and `DPW_UNMASK=rlwe` refuse `DPW_CUSTODIAN_ENDPOINTS`.
+- **Routed vs. local tensors:** `libdark-pouw-hook` intercepts `PTQ1_0` linear projections (`blk.*`, `blk.64.nextn.eh_proj`, `output.weight`); F32 SSM/norm tensors run locally in the clear unless delegated via `DPW_NONLIN=1`.
+- **Hardware & scheme trade-offs:** On Apple M2 Max Metal, GPU-resident single-plane `LPN` beats 6-plane `MLWE` across `T = 16..2048`. On Strix Halo RDNA3.5 (`5120×17408`), single-plane `LPN` beats 6-plane `Standard128` `MLWE` on GPU mine at `T = 64` (`2.51×`) and combined mine+denoise through `T = 256` (`3.75×` smaller hint cache), while 6-plane `MLWE` has higher raw `dot4` mine throughput at `T >= 128`.
+- **Remotes:** `origin` points to upstream PrismML `llama.cpp`; Dark-PoUW commits publish exclusively to remote `ember` branch `dark-pouw`.
+
+## Sibling Repositories
+
+| Repository | Role | Live Page |
+| --- | --- | --- |
+| [**`dreggference`**](https://github.com/emberian/dreggference) | Solana SBF confidential AI inference channels (DRGCHN01) & PTJ1 single-column fraud court | [Explorer](https://emberian.github.io/dreggference/) |
+| [**`hfhss`**](https://github.com/emberian/hfhss) | `StreamReinsPIRe-PTQ1`, `Dark-PoUW` / `LPN-PoUW`, `Ext2` 3PC, VDPF splines, `C127` GLU, and `ErasureReceipt`s | [Live Verifier](https://emberian.github.io/hfhss/) |
+| **`llama-dark-pouw`** *(this repo)* | Metal & Vulkan GPU miner/runtime for `PTQ1_0` Matrix-LWE, `LPN-PoUW`, and zero-custodian RLWE over 27B ternary models | — |
+| [**`dsig-v2`**](https://github.com/emberian/dsig-v2) | Native `Circle-P256`, `GF(2^64)` binary spine, `WRegion`/Law #1 coprocessors, `Radix8-Ajtai`/`TTRP-PikkuFold`, and Shielded Dark FBA | [Overview](https://emberian.github.io/dsig-v2/) |
+| [**`panzk`**](https://github.com/emberian/panzk) | Pancake semantic zkVM, `Circle-P256` + `GF(2^64)` passkeys, `zkTLS` receipts, and zero-copy parsers | [Overview](https://emberian.github.io/panzk/) |
+| [**`qsag`**](https://github.com/emberian/qsag) | Native `sol_keccak256` Solana PQ treasury, `Cut-the-Hash` signing, Beam `Hem` / `QSAGIVC2`, and 19-chain migration | [Overview](https://emberian.github.io/qsag/) |
+| [**`keygate`**](https://github.com/emberian/keygate) | Non-possession credential broker, policy-gated Solana & channel signing, and PQ output guardrails | — |
+| [**`zkml-research`**](https://github.com/emberian/zkml-research) | Open research notes, measurements, and verdicts on verifiable ML and encrypted inference | [Index](https://emberian.github.io/zkml-research/) |
+| [**`aikwua`**](https://github.com/emberian/aikwua) | Survey and hiding PQ telemetry-chain proof demo for verifying AI datacenter compute | — |
+
+## License
+
+MIT ([`LICENSE`](LICENSE)), matching upstream `llama.cpp`.
+
+---
+
+Everything below is the upstream PrismML `llama.cpp` README.
 
 # llama.cpp
 
