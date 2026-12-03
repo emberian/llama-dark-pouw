@@ -3,9 +3,11 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <future>
 
 namespace dpw {
 
@@ -64,7 +66,8 @@ constexpr uint64_t mont_r2() {
     for (int i = 0; i < 128; ++i) r = (r << 1) % P;
     return (uint64_t) r;
 }
-inline uint64_t to_mont(uint64_t a) { return mont(a, mont_r2()); }
+constexpr uint64_t MONT_R2 = mont_r2();
+inline uint64_t to_mont(uint64_t a) { return mont(a, MONT_R2); }
 
 int bitrev(int x, int bits) {
     int r = 0;
@@ -221,7 +224,7 @@ std::array<std::vector<uint64_t>, 2> key_specs(const ring & r, const stream_para
 struct chain_inputs {
     std::vector<uint64_t> w[2]; // m x n
 };
-chain_inputs block_inputs(const ring & r, const stream_params & p, const std::vector<uint64_t> & a_specs, const zc_weight & w, int jb) {
+chain_inputs block_inputs(const ring & r, const stream_params & p, const std::vector<uint64_t> & a_specs, const stream_weight & w, int jb) {
     const int n = r.n, m = r.m;
     const int kb = (int) ((w.k + n - 1) / n);
     const uint64_t n_inv = pow_q((uint64_t) n, Q - 2);
@@ -235,7 +238,7 @@ chain_inputs block_inputs(const ring & r, const stream_params & p, const std::ve
             // w~_{b,col}(X) = sum_c W[b n + c][col] X^{-c}
             std::fill(d.begin(), d.end(), 0);
             for (int c = 0; c < n && (int64_t) b * n + c < w.k; ++c) {
-                const int v = w.w[(size_t) ((int64_t) b * n + c) * w.n + col];
+                const int v = w.at((int64_t) b * n + c, col);
                 if (c == 0) d[0] = v; else d[n - c] = -v;
             }
             for (int x = 0; x < n; ++x) wp[x] = to_p(d[x]);
@@ -338,16 +341,59 @@ struct block_unit {
 };
 
 // Runs fn(unit index, chain inputs) over all output blocks, a bounded batch of inputs held at a time.
-void for_blocks(const ring & r, const stream_params & p, const std::vector<const zc_weight *> & ws, const std::vector<std::vector<uint64_t>> & a_specs,
-                const std::vector<block_unit> & units, const std::function<void(size_t, size_t, const std::vector<chain_inputs> &)> & fn) {
+std::array<std::vector<uint64_t>, 2> public_key_specs(const ring & r, const stream_params & p, const digest & seed) {
+    std::vector<uint64_t> polys;
+    for (int l = 0; l < p.ell; ++l) {
+        const auto a = expand_ksk_a(seed, p, l);
+        polys.insert(polys.end(), a.begin(), a.end());
+    }
+    return key_specs(r, p, polys.data(), false);
+}
+
+void for_blocks(const ring & r, const stream_params & p, const std::vector<stream_weight> & ws, const std::vector<std::vector<uint64_t>> & a_specs,
+                const std::vector<block_unit> & units, stream_block_engine * engine, stream_pack_stats * stats,
+                const std::function<void(size_t, size_t, const std::vector<chain_inputs> &)> & fn) {
+    if (stats) stats->blocks += units.size();
     // each held block costs a few n x n tables
     const size_t batch = std::max<size_t>(1, (size_t) n_threads() * 2048 * 2048 / ((size_t) p.n * p.n < 2048 * 2048 ? 2048 * 2048 : (size_t) p.n * p.n));
+    if (engine && engine->supports(p.n)) {
+        // device copies live in the caller's slot, else for this pass alone
+        std::vector<std::shared_ptr<void>> local(ws.size());
+        std::vector<stream_weight> dw = ws;
+        for (size_t j = 0; j < dw.size(); ++j) {
+            if (!dw[j].dev) dw[j].dev = &local[j];
+        }
+        const size_t step = std::max<size_t>(1, std::min<size_t>(batch, (size_t) n_threads() / 2));
+        auto produce = [&](size_t u0) {
+            const size_t cnt = std::min(step, units.size() - u0);
+            std::vector<chain_inputs> in(cnt);
+            const double t0 = now_ms();
+            for (size_t i = 0; i < cnt; ++i) {
+                const block_unit & u = units[u0 + i];
+                std::string err;
+                if (!engine->chain_inputs(p.n, a_specs[u.job], dw[u.job], u.jb, in[i].w, err)) GGML_ABORT("dark-pouw: stream block engine: %s", err.c_str());
+            }
+            if (stats) {
+                stats->engine_ms += now_ms() - t0;
+                stats->engine_blocks += cnt;
+            }
+            return in;
+        };
+        std::future<std::vector<chain_inputs>> next;
+        if (!units.empty()) next = std::async(std::launch::async, produce, (size_t) 0);
+        for (size_t u0 = 0; u0 < units.size(); u0 += step) {
+            const std::vector<chain_inputs> in = next.get();
+            if (u0 + step < units.size()) next = std::async(std::launch::async, produce, u0 + step);
+            fn(u0, in.size(), in);
+        }
+        return;
+    }
     for (size_t u0 = 0; u0 < units.size(); u0 += batch) {
         const size_t cnt = std::min(batch, units.size() - u0);
         std::vector<chain_inputs> in(cnt);
         const std::function<void(int64_t)> one = [&](int64_t i) {
             const block_unit & u = units[u0 + (size_t) i];
-            in[(size_t) i] = block_inputs(r, p, a_specs[u.job], *ws[u.job], u.jb);
+            in[(size_t) i] = block_inputs(r, p, a_specs[u.job], ws[u.job], u.jb);
         };
         // few blocks: one after the other so that each uses every thread inside
         if (cnt * 2 < (size_t) n_threads()) {
@@ -401,25 +447,23 @@ std::vector<uint64_t> stream_expand_a(const digest & seed, const stream_params &
     return expand_poly(seed, p, "dark-pouw/stream/a-block/cpp/v1", layer, (uint64_t) b);
 }
 
-bool stream_derive(const stream_params & p, const digest & seed, uint64_t layer, const zc_weight & w, size_t max_rows,
-                   uint32_t min_delta_bits, stream_layer & out) {
-    if (!p.valid() || max_rows == 0 || w.k <= 0 || w.n <= 0 || (int64_t) w.w.size() != w.k * w.n) return false;
-    std::vector<uint64_t> l1((size_t) w.n, 0), l2((size_t) w.n, 0);
-    int wmax = 0;
-    for (int64_t r = 0; r < w.k; ++r) {
-        for (int64_t c = 0; c < w.n; ++c) {
-            const int a = std::abs((int) w.w[(size_t) r * w.n + c]);
-            l1[c] += (uint64_t) a;
-            l2[c] += (uint64_t) (a * a);
-            wmax = std::max(wmax, a);
-        }
-    }
-    if (wmax > 127) return false;
+digest stream_weight::w_digest() const {
+    ts h(ds::LEAF);
+    const uint8_t width = w16 ? 2 : 1;
+    h.absorb("dark-pouw/stream/weight/v1", 26).absorb(&width, 1).absorb_u64((uint64_t) k).absorb_u64((uint64_t) n);
+    h.absorb(w16 ? (const void *) w16 : (const void *) w8, (size_t) (k * n) * width);
+    return h.digest_out();
+}
+
+namespace {
+
+// Delta and the message window from the column bounds of W: sum |w| and sum w^2 of the worst column, and max |w|.
+bool derive_bounds(const stream_params & p, const digest & seed, uint64_t layer, int64_t k, int64_t n_cols, uint64_t l1m, uint64_t l2m,
+                   int wmax, size_t max_rows, uint32_t min_delta_bits, stream_layer & out) {
     // mask polynomial: ceil(K / n) * n accumulated limb x weight products must stay exact
-    const double kb = (double) ((w.k + p.n - 1) / p.n);
+    const double kb = (double) ((k + p.n - 1) / p.n);
     if (kb * p.n * std::ldexp(1.0, LIMB - 1) * std::max(wmax, 1) >= (double) (P / 2)) return false;
-    const uint64_t l1m = *std::max_element(l1.begin(), l1.end()), l2m = *std::max_element(l2.begin(), l2.end());
-    const double log_e = std::log2((double) max_rows * (double) w.n);
+    const double log_e = std::log2((double) max_rows * (double) n_cols);
     const double eta = STREAM_ETA, z = std::ldexp(1.0, p.z_bits);
     const double tau_pack = tau_for(eta / 2.0 * z * z / 12.0, (double) p.n * p.ell * p.n, eta * z / 2.0, STREAM_FAIL_LOG2_MAX - 2.0 - log_e);
     const double tau_scan = tau_for(eta / 2.0, (double) l2m, eta * wmax, -66.0 - log_e);
@@ -433,21 +477,64 @@ bool stream_derive(const stream_params & p, const digest & seed, uint64_t layer,
         out.params = p;
         out.seed = seed;
         out.layer = layer;
-        out.k = w.k;
-        out.n_cols = w.n;
+        out.k = k;
+        out.n_cols = n_cols;
         out.delta_bits = bits;
         out.msg_abs_max = (int64_t) msg;
         out.col_l1_max = l1m;
         out.col_l2sq_max = l2m;
         out.max_rows = max_rows;
-        out.w_digest = w.w_digest();
         return true;
     }
     return false;
 }
 
+} // namespace
+
+bool stream_derive(const stream_params & p, const digest & seed, uint64_t layer, const stream_weight & w, size_t max_rows,
+                   uint32_t min_delta_bits, stream_layer & out) {
+    if (!p.valid() || max_rows == 0 || w.k <= 0 || w.n <= 0 || (!w.w8 && !w.w16)) return false;
+    std::vector<uint64_t> l1((size_t) w.n, 0), l2((size_t) w.n, 0);
+    int wmax = 0;
+    for (int64_t r = 0; r < w.k; ++r) {
+        for (int64_t c = 0; c < w.n; ++c) {
+            const int a = std::abs(w.at(r, c));
+            l1[c] += (uint64_t) a;
+            l2[c] += (uint64_t) a * (uint64_t) a;
+            wmax = std::max(wmax, a);
+        }
+    }
+    if (wmax > (w.w16 ? 32768 : 127)) return false;
+    if (!derive_bounds(p, seed, layer, w.k, w.n, *std::max_element(l1.begin(), l1.end()), *std::max_element(l2.begin(), l2.end()), wmax,
+                       max_rows, min_delta_bits, out)) {
+        return false;
+    }
+    out.w_digest = w.w_digest();
+    return true;
+}
+
+bool stream_derive_one_hot(const stream_params & p, const digest & seed, uint64_t layer, int64_t k, int64_t n, int wmax, stream_layer & out) {
+    if (!p.valid() || k <= 0 || n <= 0 || wmax < 1 || wmax > 32768) return false;
+    if (!derive_bounds(p, seed, layer, k, n, (uint64_t) k * wmax, (uint64_t) k * wmax * wmax, wmax, 1, 4, out)) return false;
+    if (out.msg_abs_max < wmax) return false;
+    out.one_hot_max = wmax;
+    return true;
+}
+
 bool stream_window_ok(const stream_layer & lp, const int8_t * x, size_t rows) {
     const i128 window = lp.msg_abs_max;
+    if (lp.one_hot_max > 0) {
+        for (size_t t = 0; t < rows; ++t) {
+            int64_t ones = 0;
+            for (int64_t c = 0; c < lp.k; ++c) {
+                const int v = x[t * lp.k + c];
+                if (v != 0 && v != 1) return false;
+                ones += v;
+            }
+            if (ones != 1) return false;
+        }
+        return true;
+    }
     for (size_t t = 0; t < rows; ++t) {
         i128 sup = 0, l2sq = 0;
         for (int64_t c = 0; c < lp.k; ++c) {
@@ -460,32 +547,29 @@ bool stream_window_ok(const stream_layer & lp, const int8_t * x, size_t rows) {
     return true;
 }
 
-void stream_pack(const stream_params & p, const digest & seed, const std::vector<const uint64_t *> & keys, std::vector<stream_pack_job> & jobs) {
+void stream_pack(const stream_params & p, const digest & seed, const std::vector<const uint64_t *> & keys, std::vector<stream_pack_job> & jobs,
+                 stream_block_engine * engine, stream_pack_stats * stats) {
+    const double wall0 = now_ms();
     const ring r(p.n);
     const int n = p.n;
     const size_t rows = keys.size();
-    std::vector<uint64_t> ksk_a_poly;
-    for (int l = 0; l < p.ell; ++l) {
-        const auto a = expand_ksk_a(seed, p, l);
-        ksk_a_poly.insert(ksk_a_poly.end(), a.begin(), a.end());
-    }
-    const auto ksk_a = key_specs(r, p, ksk_a_poly.data(), false);
+    const auto ksk_a = public_key_specs(r, p, seed);
     std::vector<std::array<std::vector<uint64_t>, 2>> row_specs(rows);
     parallel_for((int64_t) rows, [&](int64_t t) { row_specs[(size_t) t] = key_specs(r, p, keys[(size_t) t], false); });
 
-    std::vector<const zc_weight *> ws;
+    std::vector<stream_weight> ws;
     std::vector<std::vector<uint64_t>> a_specs;
     std::vector<block_unit> units;
     for (size_t j = 0; j < jobs.size(); ++j) {
         ws.push_back(jobs[j].w);
-        a_specs.push_back(layer_a_specs(r, p, seed, jobs[j].layer, jobs[j].w->k));
-        const int blocks = p.blocks(jobs[j].w->n);
+        a_specs.push_back(layer_a_specs(r, p, seed, jobs[j].layer, jobs[j].w.k));
+        const int blocks = p.blocks(jobs[j].w.n);
         jobs[j].out.assign(rows * (size_t) blocks * n, 0);
         for (int jb = 0; jb < blocks; ++jb) units.push_back({j, jb});
     }
     if (rows == 0) return;
     const int period = flush_period(p, p.ell);
-    for_blocks(r, p, ws, a_specs, units, [&](size_t u0, size_t cnt, const std::vector<chain_inputs> & in) {
+    for_blocks(r, p, ws, a_specs, units, engine, stats, [&](size_t u0, size_t cnt, const std::vector<chain_inputs> & in) {
         // the public chain is recomputed per row group, so rows split only when there are idle threads and many rows
         const size_t groups = std::max<size_t>(1, std::min((size_t) n_threads() / (2 * cnt), rows / 8));
         std::vector<std::vector<uint64_t>> part(cnt * 2 * groups); // rows of the group x n
@@ -534,7 +618,7 @@ void stream_pack(const stream_params & p, const digest & seed, const std::vector
         for (size_t task = 0; task < part.size(); ++task) {
             const size_t i = task / (2 * groups), g = task % groups;
             const block_unit & u = units[u0 + i];
-            const size_t blocks = (size_t) p.blocks(jobs[u.job].w->n);
+            const size_t blocks = (size_t) p.blocks(jobs[u.job].w.n);
             const size_t t0 = rows * g / groups, nr = part[task].size() / n;
             for (size_t t = 0; t < nr; ++t) {
                 uint64_t * o = jobs[u.job].out.data() + ((t0 + t) * blocks + u.jb) * n;
@@ -542,27 +626,116 @@ void stream_pack(const stream_params & p, const digest & seed, const std::vector
             }
         }
     });
+    if (stats) stats->wall_ms += now_ms() - wall0;
 }
 
-void stream_sketch_build(const digest & key, std::vector<stream_sketch_job> & jobs) {
+size_t stream_prepared::state_bytes() const {
+    size_t b = 8 * (a1.size() + a2.size());
+    for (const auto & s : steps) b += 8 * s.size();
+    return b;
+}
+
+void stream_prepare(const stream_params & p, const digest & seed, uint64_t layer, const stream_weight & w, stream_prepared & out,
+                    stream_block_engine * engine, stream_pack_stats * stats) {
+    const double wall0 = now_ms();
+    const ring r(p.n);
+    const auto ksk_a = public_key_specs(r, p, seed);
+    const std::vector<stream_weight> ws = {w};
+    const std::vector<std::vector<uint64_t>> a_specs = {layer_a_specs(r, p, seed, layer, w.k)};
+    const int blocks = p.blocks(w.n);
+    std::vector<block_unit> units;
+    for (int jb = 0; jb < blocks; ++jb) units.push_back({0, jb});
+    out = stream_prepared{};
+    out.params = p;
+    out.seed = seed;
+    out.n_cols = w.n;
+    out.steps.resize((size_t) blocks * 2);
+    out.a1.assign((size_t) blocks * p.n, 0);
+    out.a2 = out.a1;
+    const size_t step = (size_t) p.ell * p.n;
+    for_blocks(r, p, ws, a_specs, units, engine, stats, [&](size_t u0, size_t cnt, const std::vector<chain_inputs> & in) {
+        parallel_for((int64_t) (cnt * 2), [&](int64_t task) {
+            const size_t i = (size_t) task / 2;
+            const int ch = (int) (task % 2), jb = units[u0 + i].jb;
+            auto & keep = out.steps[(size_t) jb * 2 + ch];
+            keep.resize((size_t) r.m * step);
+            const auto c1 = run_chain(r, p, in[i].w[ch], ksk_a[ch], [&](int k, const uint64_t * dm) { memcpy(keep.data() + (size_t) k * step, dm, 8 * step); });
+            memcpy((ch == 0 ? out.a1 : out.a2).data() + (size_t) jb * p.n, c1.data(), 8 * (size_t) p.n);
+        });
+    });
+    if (stats) stats->wall_ms += now_ms() - wall0;
+}
+
+// c0 = sum_k tau_5^k(sum_l D_{k,l} b_l), unrolled so that slot ranges are independent. A run of at most `period` steps
+// is exact over the aux prime; each run is brought back mod q on its own.
+void stream_pack_prepared(const stream_prepared & prep, const std::vector<const uint64_t *> & keys, std::vector<uint64_t> & out) {
+    const stream_params & p = prep.params;
+    const ring r(p.n);
+    const int n = p.n, m = r.m;
+    const size_t rows = keys.size(), blocks = prep.steps.size() / 2;
+    out.assign(rows * blocks * n, 0);
+    if (rows == 0) return;
+    std::vector<std::array<std::vector<uint64_t>, 2>> row_specs(rows);
+    parallel_for((int64_t) rows, [&](int64_t t) { row_specs[(size_t) t] = key_specs(r, p, keys[(size_t) t], false); });
+    const int period = flush_period(p, p.ell), runs = (m + period - 1) / period;
+    const size_t chains = rows * blocks * 2;
+    const int parts = (int) std::max<size_t>(1, std::min<size_t>(16, 2 * (size_t) n_threads() / chains));
+    std::vector<uint64_t> acc(chains * runs * 2 * n, 0);
+    parallel_for((int64_t) (chains * parts), [&](int64_t task) {
+        const size_t chain = (size_t) task / parts;
+        const int part = (int) (task % parts), x0 = n * part / parts, x1 = n * (part + 1) / parts;
+        const size_t t = chain / (blocks * 2), unit = chain % (blocks * 2);
+        const uint64_t * steps = prep.steps[unit].data();
+        const uint64_t * b = row_specs[t][unit % 2].data();
+        std::vector<int> y((size_t) (x1 - x0));
+        for (int x = x0; x < x1; ++x) y[x - x0] = x;
+        for (int k = 0; k < m; ++k) {
+            const uint64_t * dm = steps + (size_t) k * p.ell * n;
+            uint64_t * o = acc.data() + (chain * runs + k / period) * 2 * n;
+            for (int x = x0; x < x1; ++x) {
+                const int at = y[x - x0];
+                for (int limb = 0; limb < 2; ++limb) {
+                    const uint64_t * bl = b + (size_t) limb * n + at;
+                    u128 wide = 0;
+                    uint64_t sum = o[limb * n + x];
+                    for (int l = 0; l < p.ell; ++l) {
+                        wide += (u128) bl[(size_t) l * 2 * n] * dm[(size_t) l * n + at];
+                        if ((l & 3) == 3 || l + 1 == p.ell) {
+                            sum = add_p(sum, redc_p(wide));
+                            wide = 0;
+                        }
+                    }
+                    o[limb * n + x] = sum;
+                }
+                y[x - x0] = r.perm5[at];
+            }
+        }
+    });
+    std::vector<uint64_t> poly(chains * runs * n);
+    parallel_for((int64_t) (chains * runs), [&](int64_t i) { r.finish(acc.data() + (size_t) i * 2 * n, poly.data() + (size_t) i * n); });
+    for (size_t chain = 0; chain < chains; ++chain) {
+        const size_t t = chain / (blocks * 2), jb = (chain % (blocks * 2)) / 2;
+        uint64_t * o = out.data() + (t * blocks + jb) * n;
+        for (int run = 0; run < runs; ++run) {
+            for (int x = 0; x < n; ++x) o[x] = add_q(o[x], poly[(chain * runs + run) * n + x]);
+        }
+    }
+}
+
+void stream_sketch_build(const digest & key, std::vector<stream_sketch_job> & jobs, stream_block_engine * engine) {
     if (jobs.empty()) return;
     const stream_params p = jobs[0].out->lp.params;
     const digest seed = jobs[0].out->lp.seed;
     const ring r(p.n);
     const int n = p.n, tau = STREAM_SKETCH_TAU;
-    std::vector<uint64_t> ksk_a_poly;
-    for (int l = 0; l < p.ell; ++l) {
-        const auto a = expand_ksk_a(seed, p, l);
-        ksk_a_poly.insert(ksk_a_poly.end(), a.begin(), a.end());
-    }
-    const auto ksk_a = key_specs(r, p, ksk_a_poly.data(), false);
+    const auto ksk_a = public_key_specs(r, p, seed);
 
-    std::vector<const zc_weight *> ws;
+    std::vector<stream_weight> ws;
     std::vector<std::vector<uint64_t>> a_specs;
     std::vector<block_unit> units;
     for (size_t j = 0; j < jobs.size(); ++j) {
         stream_sketch & sk = *jobs[j].out;
-        const zc_weight & w = *jobs[j].w;
+        const stream_weight & w = jobs[j].w;
         GGML_ASSERT(sk.lp.params == p && sk.lp.seed == seed && sk.lp.k == w.k && sk.lp.n_cols == w.n);
         const int blocks = sk.lp.blocks();
         sk.rho.resize((size_t) tau * blocks * n);
@@ -583,17 +756,16 @@ void stream_sketch_build(const digest & key, std::vector<stream_sketch_job> & jo
             const int t = (int) (i / w.k);
             const int64_t kk = i % w.k;
             const uint64_t * rho = sk.rho.data() + (size_t) t * blocks * n;
-            const int8_t * wr = w.w.data() + (size_t) kk * w.n;
             i128 acc = 0;
-            for (int64_t col = 0; col < w.n; ++col) acc += (i128) (int64_t) rho[col] * wr[col];
+            for (int64_t col = 0; col < w.n; ++col) acc += (i128) (int64_t) rho[col] * w.at(kk, col);
             sk.v[(size_t) t * w.k + kk] = res_q(acc);
         });
-        ws.push_back(&w);
+        ws.push_back(w);
         a_specs.push_back(layer_a_specs(r, p, seed, sk.lp.layer, w.k));
         for (int jb = 0; jb < blocks; ++jb) units.push_back({j, jb});
     }
     const int period = flush_period(p, 1);
-    for_blocks(r, p, ws, a_specs, units, [&](size_t u0, size_t cnt, const std::vector<chain_inputs> & in) {
+    for_blocks(r, p, ws, a_specs, units, engine, nullptr, [&](size_t u0, size_t cnt, const std::vector<chain_inputs> & in) {
         std::vector<std::vector<uint64_t>> part(cnt * 2), a_out(cnt * 2); // tau x ell x n, n
         parallel_for((int64_t) (cnt * 2), [&](int64_t task) {
             const size_t i = (size_t) task / 2;
@@ -647,6 +819,27 @@ void stream_sketch_build(const digest & key, std::vector<stream_sketch_job> & jo
             memcpy((task % 2 == 0 ? sk.a1 : sk.a2).data() + (size_t) u.jb * n, a_out[task].data(), 8 * (size_t) n);
         }
     });
+}
+
+bool stream_session::agree(const stream_layer & lp, const std::vector<std::vector<uint64_t>> & answers, size_t rows, stream_sketch & masks,
+                           stream_settled & out) const {
+    // each answer is b* (rows x blocks x n), then A1 and A2 (blocks x n each)
+    const size_t width = (size_t) lp.blocks() * p.n;
+    if (!(lp.params == p) || lp.seed != seed || rows == 0 || rows > rows_ || answers.size() < 2) return false;
+    for (const auto & a : answers) {
+        if (a.size() != (rows + 2) * width || a != answers[0]) return false;
+        for (uint64_t v : a) {
+            if (v >= Q) return false;
+        }
+    }
+    masks = stream_sketch{};
+    masks.lp = lp;
+    masks.a1.assign(answers[0].begin() + rows * width, answers[0].begin() + (rows + 1) * width);
+    masks.a2.assign(answers[0].begin() + (rows + 1) * width, answers[0].end());
+    out.sk = &masks;
+    out.rows = rows;
+    out.b_star.assign(answers[0].begin(), answers[0].begin() + rows * width);
+    return true;
 }
 
 stream_session::stream_session(const stream_params & p_, const digest & seed_, size_t rows, const digest & entropy_)
@@ -735,7 +928,7 @@ bool stream_session::verify(stream_sketch & sk, const std::vector<uint64_t> & b,
             return false;
         }
     }
-    bool ok = true;
+    std::atomic<bool> ok{true};
     parallel_for((int64_t) rows * STREAM_SKETCH_TAU, [&](int64_t task) {
         const size_t t = (size_t) task / STREAM_SKETCH_TAU;
         const int pr = (int) (task % STREAM_SKETCH_TAU);

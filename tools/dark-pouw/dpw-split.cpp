@@ -1,5 +1,9 @@
 // Split client <-> untrusted miner (see dpw-split.h).
 #include "dpw-split.h"
+#include "dead-drop.h"
+#ifdef DPW_HAVE_GPU
+#include "stream-gpu.h"
+#endif
 #include "ggml.h"
 
 #include <algorithm>
@@ -280,6 +284,7 @@ struct miner_member {
     tern_weight tw;
     std::vector<zc_weight> w;                       // per chunk
     std::vector<std::unique_ptr<chunk_scan>> scan;  // per chunk
+    std::deque<std::shared_ptr<void>> dev, scan_dev; // stream: per chunk, the device copies of the two engines
     std::deque<zc_hint> hints;                      // zc: per chunk
 #ifdef DPW_HAVE_GPU
     gpu_weight * gw = nullptr;                      // lpn
@@ -296,6 +301,7 @@ struct pack_state {
     bool done = false;
     double ms = 0;
     std::vector<stream_pack_job> jobs;
+    size_t batched = 0; // sessions packed in the same pass
 };
 
 struct miner_session {
@@ -325,6 +331,10 @@ struct miner_service::impl {
     bool stop = false;
     std::shared_ptr<miner_session> want_s;
     uint64_t want_g = 0;
+    // one engine per thread: the packer and the query path
+    std::unique_ptr<stream_block_engine> pack_engine, scan_engine;
+    bool engines_tried = false;
+    int64_t cached_bytes = 0;
 
     ~impl() {
         {
@@ -333,6 +343,13 @@ struct miner_service::impl {
         }
         cv.notify_all();
         if (packer.joinable()) packer.join();
+        // device copies go before the engines that own their devices
+        for (auto & kv : groups) {
+            for (auto & m : kv.second->members) {
+                m.dev.clear();
+                m.scan_dev.clear();
+            }
+        }
 #ifdef DPW_HAVE_GPU
         for (auto & kv : groups) {
             for (auto & m : kv.second->members) {
@@ -363,29 +380,76 @@ struct miner_service::impl {
         return false;
     }
 
+    void open_engines() {
+        if (engines_tried) return;
+        engines_tried = true;
+#ifdef DPW_HAVE_GPU
+        if (!g || !opt.stream_gpu) return;
+        std::string err;
+        pack_engine = stream_gpu::open(g, err);
+        if (pack_engine) scan_engine = stream_gpu::open(g, err);
+        if (!pack_engine || !scan_engine) fprintf(stderr, "dark-pouw miner: stream kernels unavailable, packing on the CPU: %s\n", err.c_str());
+#endif
+    }
+
+    // the packer's engine when no packer thread runs, else the query path's
+    stream_block_engine * pack_engine_idle() { return packer.joinable() ? scan_engine.get() : pack_engine.get(); }
+
     void pack_loop() {
         std::unique_lock<std::mutex> lk(mu);
         for (;;) {
-            std::shared_ptr<miner_session> s;
+            std::shared_ptr<miner_session> first;
             uint64_t gid = 0;
-            cv.wait(lk, [&] { return stop || next_pack(s, gid); });
+            cv.wait(lk, [&] { return stop || next_pack(first, gid); });
             if (stop) return;
-            const miner_group * gr = groups.at(gid).get();
+            miner_group * gr = groups.at(gid).get();
+            // every session that waits for this group joins: the block work depends on the public weights alone
+            std::vector<std::shared_ptr<miner_session>> batch = {first};
+            size_t rows = first->rows;
+            for (auto & ss : sessions) {
+                if (ss != first && ss->p == first->p && ss->seed == first->seed && !ss->packs[gid].done &&
+                    rows + ss->rows <= (size_t) std::max(opt.pack_batch_rows, 0)) {
+                    batch.push_back(ss);
+                    rows += ss->rows;
+                }
+            }
             std::vector<stream_pack_job> jobs;
-            for (const auto & m : gr->members) {
-                for (int c = 0; c < gr->desc.chunks(); ++c) jobs.push_back({gr->desc.layers[c], &m.w[c], {}});
+            for (auto & m : gr->members) {
+                for (int c = 0; c < gr->desc.chunks(); ++c) {
+                    stream_weight w(&m.w[c]);
+                    w.dev = m.dev.empty() ? nullptr : &m.dev[c];
+                    jobs.push_back({gr->desc.layers[c], w, {}});
+                }
             }
             std::vector<const uint64_t *> keys;
-            for (const auto & k : s->keys) keys.push_back(k.data());
+            for (const auto & s : batch) {
+                for (const auto & k : s->keys) keys.push_back(k.data());
+            }
             lk.unlock();
             const double t0 = now_ms();
-            stream_pack(s->p, s->seed, keys, jobs);
+            stream_pack_stats st;
+            stream_pack(first->p, first->seed, keys, jobs, pack_engine.get(), &st);
             const double ms = now_ms() - t0;
+            if (opt.verbose) {
+                fprintf(stderr, "dark-pouw miner: packed %zu blocks for %zu sessions (%zu rows) in %.0f ms (%zu blocks on the GPU, %.0f ms)\n",
+                        st.blocks, batch.size(), rows, ms, st.engine_blocks, st.engine_ms);
+            }
             lk.lock();
-            pack_state & ps = s->packs[gid];
-            ps.jobs = std::move(jobs);
-            ps.ms = ms;
-            ps.done = true;
+            size_t r0 = 0;
+            for (const auto & s : batch) {
+                pack_state & ps = s->packs[gid];
+                ps.jobs.clear();
+                for (const auto & j : jobs) {
+                    const size_t width = (size_t) s->p.blocks(j.w.n) * s->p.n;
+                    stream_pack_job part{j.layer, j.w, {}};
+                    part.out.assign(j.out.begin() + r0 * width, j.out.begin() + (r0 + s->rows) * width);
+                    ps.jobs.push_back(std::move(part));
+                }
+                ps.ms = ms;
+                ps.batched = batch.size();
+                ps.done = true;
+                r0 += s->rows;
+            }
             done_cv.notify_all();
         }
     }
@@ -420,6 +484,11 @@ struct miner_service::impl {
                 continue;
             }
             split_weight(tern_weight_kn(m.tw), md.k, md.n, d.chunks(), (int) md.gain, m.w);
+            if (d.scheme == split_scheme::stream && cached_bytes + md.k * md.n <= (int64_t) opt.weight_cache_mb << 20) {
+                cached_bytes += md.k * md.n;
+                m.dev.resize(d.chunks());
+                m.scan_dev.resize(d.chunks());
+            }
             for (int c = 0; c < d.chunks(); ++c) {
                 if (m.w[c].w_digest() != md.chunk_digests[c]) return "weight digest mismatch (the miner holds another model): " + md.name;
                 m.scan.push_back(std::make_unique<chunk_scan>(g, m.tw, m.w[c], c, (int) md.gain));
@@ -455,8 +524,9 @@ struct miner_service::impl {
             }
         }
         std::lock_guard<std::mutex> lk(mu);
+        open_engines();
         sessions.push_back(std::move(s));
-        while (sessions.size() > 4) sessions.pop_front();
+        while (sessions.size() > 32) sessions.pop_front();
         if (!packer.joinable()) packer = std::thread([this] { pack_loop(); });
         cv.notify_all();
         return {};
@@ -502,7 +572,21 @@ struct miner_service::impl {
         std::string err;
         for (size_t i = 0; i < gr->members.size(); ++i) {
             for (int c = 0; c < chunks; ++c) {
-                if (!gr->members[i].scan[c]->run(b[c].data(), rows, y[i * chunks + c], err)) return err;
+                chunk_scan & scan = *gr->members[i].scan[c];
+#ifdef DPW_HAVE_GPU
+                // chunks the PTQ1_0 kernel cannot hold (a gain, or a cut block) go through the int8 stream scan
+                if (!scan.on_gpu() && scan_engine) {
+                    std::vector<uint64_t> yq;
+                    stream_gpu & sg = static_cast<stream_gpu &>(*scan_engine);
+                    miner_member & m = gr->members[i];
+                    stream_weight w(&m.w[c]);
+                    w.dev = m.scan_dev.empty() ? nullptr : &m.scan_dev[c];
+                    if (!sg.scan(w, b[c].data(), rows, yq, err)) return err;
+                    y[i * chunks + c].assign(yq.begin(), yq.end());
+                    continue;
+                }
+#endif
+                if (!scan.run(b[c].data(), rows, y[i * chunks + c], err)) return err;
             }
         }
         const double t1 = now_ms();
@@ -517,7 +601,7 @@ struct miner_service::impl {
         out.f64(t2 - t1);
         out.f64(ps.ms);
         for (size_t u = 0; u < ps.jobs.size(); ++u) {
-            const zc_weight & w = *ps.jobs[u].w;
+            const stream_weight & w = ps.jobs[u].w;
             const size_t blocks = (size_t) s->p.blocks(w.n);
             std::vector<uint64_t> bs(rows * blocks * n);
             for (size_t t = 0; t < rows; ++t) {
@@ -674,6 +758,17 @@ bool miner_service::handle(uint32_t type, const bytes & payload, uint32_t & repl
         case MSG_STREAM_QUERY: err = m->do_stream_query(in, out); break;
         case MSG_ZC_QUERY: err = m->do_zc_query(in, out); break;
         case MSG_LPN_QUERY: err = m->do_lpn_query(in, out); break;
+        case MSG_DROP_OPEN:
+        case MSG_DROP_PUT:
+        case MSG_DROP_SEAL:
+        case MSG_DROP_QUERY:
+            if (!m->opt.drop) {
+                err = "this miner has no dead-drop board (--dead-drop)";
+                break;
+            }
+            m->open_engines();
+            m->opt.drop->handle(type, in, out, err, m->pack_engine_idle(), type == MSG_DROP_QUERY && m->take_fault());
+            break;
         default: err = "unknown message"; break;
     }
     if (!err.empty()) {

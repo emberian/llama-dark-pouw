@@ -33,6 +33,10 @@ enum msg_type : uint32_t {
     MSG_STREAM_QUERY = 4, // -> b* of every (member, chunk)
     MSG_ZC_QUERY = 5,     // -> (Y, Z, b*) of every (member, chunk)
     MSG_LPN_QUERY = 6,    // -> Y and the ticket statistics
+    MSG_DROP_OPEN = 7,    // dead-drop epoch (dead-drop.h) -> OK
+    MSG_DROP_PUT = 8,     // epoch, slot, sealed record -> OK
+    MSG_DROP_SEAL = 9,    // epoch -> board digest, setup ms
+    MSG_DROP_QUERY = 10,  // epoch, ksk, b -> scan ms, pack ms, b*, A1, A2
     MSG_OK = 100,
     MSG_ERROR = 101,
 };
@@ -130,12 +134,24 @@ struct group_desc {
 
 // ---------------------------------------------------------------- miner
 
+class dead_drop_store;
+
 struct miner_options {
     std::string mode = "any";   // any | stream | zc | lpn
     bool prestage = true;       // compute H' vec(ksk) of the registered groups before their queries arrive
     int64_t fault_call = 0;     // > 0: flip one bit in the answer to this query (testing)
     int zc_expand_mb = 8192;
+    // compute the stream chain inputs on the GPU. Off by default on Vulkan: on one RADV iGPU the kernels returned a wrong
+    // block about once in 20000, which the client refuses (DARK_POUW_ARCHITECTURE.md).
+#ifdef DPW_HAVE_METAL
+    bool stream_gpu = true;
+#else
+    bool stream_gpu = false;
+#endif
+    int pack_batch_rows = 256;  // pack the same group for several waiting sessions in one pass, up to this many rows
+    int weight_cache_mb = 2048; // device copies of public weights kept between packs
     bool verbose = false;
+    dead_drop_store * drop = nullptr; // serve the dead-drop messages from this board
 };
 
 // PTQ1_0 blocks of a public weight by tensor name; nullptr when unknown or the shape differs. The pointer must stay

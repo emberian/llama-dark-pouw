@@ -1,0 +1,28 @@
+// One workgroup per NTT slot r: the odd outputs of the length-2N DFT over the column index of the zero padded row
+// S[r][0..N), in place. On return S[r][j] = sum_i s_i psi^((2 j + 1) i).
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "stream_common.glsl"
+
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 1) buffer SB { uint64_t S[]; };
+layout(push_constant) uniform Push {
+    uint a;
+    uint b;
+    uint c;
+    uint d;
+} pc;
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint r = gl_WorkGroupID.x;
+    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+        uint i = t + WG * q;
+        sh[rev(i)] = mul_tw(S[r * N + i], 2u * i);
+    }
+    cyc(false, t);
+    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+        uint j = t + WG * q;
+        S[r * N + j] = sh[j];
+    }
+}

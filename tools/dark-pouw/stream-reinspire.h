@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace dpw {
@@ -41,6 +42,30 @@ struct stream_params {
     bool operator==(const stream_params & o) const { return n == o.n && z_bits == o.z_bits && ell == o.ell && production == o.production; }
 };
 
+// A public weight, K x N row-major: int8 (a model weight) or int16 (a dead-drop board). `dev` is a slot where one block
+// engine may keep its device copy. The caller keeps the slot no longer than the entries and the engine.
+struct stream_weight {
+    int64_t k = 0, n = 0;
+    const int8_t * w8 = nullptr;
+    const int16_t * w16 = nullptr;
+    std::shared_ptr<void> * dev = nullptr;
+    stream_weight() = default;
+    stream_weight(const zc_weight * w) : k(w->k), n(w->n), w8(w->w.data()) {}
+    stream_weight(const zc_weight & w) : stream_weight(&w) {}
+    stream_weight(int64_t k_, int64_t n_, const int16_t * w) : k(k_), n(n_), w16(w) {}
+    int at(int64_t r, int64_t c) const { return w16 ? w16[r * n + c] : w8[r * n + c]; }
+    digest w_digest() const;
+};
+
+// The block work that a device can take over: the chain inputs W+_k and W-_k (each n/2 x n residues mod q) of output
+// block jb, from the weight and the Montgomery spectra of the A blocks ([(2 b + limb) n + slot]).
+struct stream_block_engine {
+    virtual ~stream_block_engine() = default;
+    virtual bool supports(int ring_n) const = 0;
+    virtual bool chain_inputs(int ring_n, const std::vector<uint64_t> & a_specs, const stream_weight & w, int jb,
+                              std::vector<uint64_t> out[2], std::string & err) = 0;
+};
+
 // Block b of the public matrix of `layer`: a polynomial mod q.
 std::vector<uint64_t> stream_expand_a(const digest & seed, const stream_params & p, uint64_t layer, int b);
 
@@ -54,23 +79,49 @@ struct stream_layer {
     int64_t msg_abs_max = 0;
     uint64_t col_l1_max = 0, col_l2sq_max = 0;
     size_t max_rows = 0;
+    int one_hot_max = 0; // > 0: the messages are unit vectors and every weight entry is at most this in magnitude
     digest w_digest{};
     uint64_t delta() const { return 1ull << delta_bits; }
     int blocks() const { return params.blocks(n_cols); }
 };
 // Smallest Delta (>= 2^min_delta_bits) whose half holds the packing noise and the scan noise E W.
-bool stream_derive(const stream_params & p, const digest & seed, uint64_t layer, const zc_weight & w, size_t max_rows,
+bool stream_derive(const stream_params & p, const digest & seed, uint64_t layer, const stream_weight & w, size_t max_rows,
                    uint32_t min_delta_bits, stream_layer & out);
+// The same for a K x N matrix of any entries up to wmax that is read with unit vectors only: Delta and the noise bound
+// use the worst column, so both sides derive them without the entries.
+bool stream_derive_one_hot(const stream_params & p, const digest & seed, uint64_t layer, int64_t k, int64_t n, int wmax, stream_layer & out);
 
 // ---------------------------------------------------------------- server
 
 // out[t][jb * n + i] = (H' vec(ksk_t))_i of block jb, mod q. keys[t] holds ell * n residues. One entry per weight.
 struct stream_pack_job {
     uint64_t layer = 0;
-    const zc_weight * w = nullptr;
+    stream_weight w;
     std::vector<uint64_t> out; // rows x blocks x n
 };
-void stream_pack(const stream_params & p, const digest & seed, const std::vector<const uint64_t *> & keys, std::vector<stream_pack_job> & jobs);
+struct stream_pack_stats {
+    double engine_ms = 0, wall_ms = 0;
+    size_t engine_blocks = 0, blocks = 0;
+};
+// With an engine that supports the ring degree the chain inputs come from the device while the chains of the previous
+// blocks run on the CPU. The result is the same. An engine failure aborts.
+void stream_pack(const stream_params & p, const digest & seed, const std::vector<const uint64_t *> & keys, std::vector<stream_pack_job> & jobs,
+                 stream_block_engine * engine = nullptr, stream_pack_stats * stats = nullptr);
+
+// The public part of one weight, kept: the digit spectra of every chain step (H' in operator form) and the masks.
+// Packing a key against it costs the per-row work alone. It holds blocks * n * ell * n residues.
+struct stream_prepared {
+    stream_params params;
+    digest seed{};
+    int64_t n_cols = 0;
+    std::vector<std::vector<uint64_t>> steps; // [2 jb + chain]: m x ell x n
+    std::vector<uint64_t> a1, a2;             // blocks x n
+    size_t state_bytes() const;
+};
+void stream_prepare(const stream_params & p, const digest & seed, uint64_t layer, const stream_weight & w, stream_prepared & out,
+                    stream_block_engine * engine = nullptr, stream_pack_stats * stats = nullptr);
+// H' vec(ksk_t) (rows x blocks x n), element for element what stream_pack returns.
+void stream_pack_prepared(const stream_prepared & prep, const std::vector<const uint64_t *> & keys, std::vector<uint64_t> & out);
 
 // ---------------------------------------------------------------- client
 
@@ -87,10 +138,10 @@ struct stream_sketch {
 };
 // One pass over each weight. `key` is secret probe entropy.
 struct stream_sketch_job {
-    const zc_weight * w = nullptr;
+    stream_weight w;
     stream_sketch * out = nullptr; // lp filled by stream_derive
 };
-void stream_sketch_build(const digest & key, std::vector<stream_sketch_job> & jobs);
+void stream_sketch_build(const digest & key, std::vector<stream_sketch_job> & jobs, stream_block_engine * engine = nullptr);
 
 class stream_session;
 
@@ -118,6 +169,10 @@ class stream_session {
     bool encrypt(const stream_layer & lp, const int8_t * x, size_t rows, std::vector<uint64_t> & b);
     // b* == B W + H' vec(ksk) by the sketch. Reads no secret. A failure retires the sketch.
     bool verify(stream_sketch & sk, const std::vector<uint64_t> & b, size_t rows, std::vector<uint64_t> b_star, stream_settled & out) const;
+    // Accept an answer that is byte for byte the same from every one of at least two sources: b* and the public masks
+    // are a function of the query, the key and the weight. Sound when one source is honest. Reads no secret.
+    bool agree(const stream_layer & lp, const std::vector<std::vector<uint64_t>> & answers, size_t rows, stream_sketch & masks,
+               stream_settled & out) const;
     // x W for a verified answer (rows x n_cols).
     void decrypt(const stream_settled & st, std::vector<int64_t> & out);
 

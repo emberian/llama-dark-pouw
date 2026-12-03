@@ -161,4 +161,24 @@ bool gpu_m31_gemm(gpu_ctx * ctx, int64_t m, int64_t k, int64_t n,
                   const uint32_t * a, const uint32_t * b, std::vector<uint32_t> & c,
                   double * gpu_ms, std::string & err);
 
+// ---------------------------------------------------------------- StreamReinsPIRe compute (stream-gpu.cpp drives it)
+
+// A device context of its own, on the GPU of `ctx`: the miner's packer thread uses it beside the scans on `ctx`.
+// One thread at a time.
+struct stream_dev;
+struct stream_buf;
+enum stream_kernel { SK_COL = 0, SK_DFT, SK_OUT, SK_SCAN, SK_COUNT };
+
+stream_dev * stream_dev_open(gpu_ctx * ctx, std::string & err);
+void stream_dev_close(stream_dev * d);
+// Device storage. stream_buf_write and stream_buf_read copy through host memory.
+stream_buf * stream_buf_new(stream_dev * d, size_t bytes, std::string & err);
+void stream_buf_free(stream_buf * b);
+bool stream_buf_write(stream_buf * b, const void * data, size_t len, std::string & err);
+bool stream_buf_read(stream_buf * b, void * data, size_t len, std::string & err);
+// One kernel run to completion with a 16 byte push block. ring_n selects the build of SK_COL, SK_DFT and SK_OUT (256,
+// 2048 or 4096) and is 0 for SK_SCAN. Adds the device time to *ms.
+bool stream_dispatch(stream_dev * d, stream_kernel k, int ring_n, const std::vector<stream_buf *> & bufs, const uint32_t push[4],
+                     uint32_t gx, uint32_t gy, double * ms, std::string & err);
+
 } // namespace dpw

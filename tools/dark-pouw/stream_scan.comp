@@ -1,0 +1,76 @@
+// Y = B W mod STREAM_Q for int8 W and activations given as balanced base-256 digit planes (|digit| <= 128):
+// Y = sum_u 2^(8u) sum_k d_u[k] W[k]. Each (digit plane, 4 contraction steps) is one packed int8 dot product
+// (DPW_DOT4) or four multiply-adds. Per-plane int32 sums are exact for K 128 127 < 2^31.
+//   wp[k4 ncols + col]             bytes k = 4 k4 .. 4 k4 + 3 of column col
+//   bp[(u rows + row) k4n + k4]    the same packing for plane u of row `row`
+//   outv[row ncols + col]          Y mod STREAM_Q
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#ifdef DPW_DOT4
+#extension GL_EXT_integer_dot_product : require
+#endif
+#include "stream_common.glsl"
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer WB { uint wp[]; };
+layout(set = 0, binding = 1) readonly buffer BB { uint bp[]; };
+layout(set = 0, binding = 2) writeonly buffer OB { uint64_t outv[]; };
+layout(push_constant) uniform Push {
+    uint rows;
+    uint k4n;
+    uint ncols;
+    uint planes; // low 8 bits: digit planes; the rest: first row of this dispatch
+} pc;
+
+#define RT 4u
+#define MAXP 7u
+
+int dot4(uint a, uint b) {
+#ifdef DPW_DOT4
+    return dotPacked4x8EXT(int(a), int(b));
+#else
+    int s = 0;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        s += bitfieldExtract(int(a), int(8u * i), 8) * bitfieldExtract(int(b), int(8u * i), 8);
+    }
+    return s;
+#endif
+}
+
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    uint planes = pc.planes & 255u;
+    uint row0 = (pc.planes >> 8) + gl_WorkGroupID.y * RT;
+    if (col >= pc.ncols) {
+        return;
+    }
+    int acc[RT][MAXP];
+    [[unroll]] for (uint r = 0u; r < RT; ++r) {
+        [[unroll]] for (uint u = 0u; u < MAXP; ++u) {
+            acc[r][u] = 0;
+        }
+    }
+    for (uint k4 = 0u; k4 < pc.k4n; ++k4) {
+        uint w = wp[k4 * pc.ncols + col];
+        [[unroll]] for (uint r = 0u; r < RT; ++r) {
+            if (row0 + r < pc.rows) {
+                [[unroll]] for (uint u = 0u; u < MAXP; ++u) {
+                    if (u < planes) {
+                        acc[r][u] += dot4(bp[(u * pc.rows + row0 + r) * pc.k4n + k4], w);
+                    }
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint r = 0u; r < RT; ++r) {
+        if (row0 + r < pc.rows) {
+            uint64_t s = 0ul;
+            [[unroll]] for (uint u = 0u; u < MAXP; ++u) {
+                if (u < planes) {
+                    s = addq(s, mulq(signed_to_q(int64_t(acc[r][u])), 1ul << (8u * u)));
+                }
+            }
+            outv[(row0 + r) * pc.ncols + col] = s;
+        }
+    }
+}

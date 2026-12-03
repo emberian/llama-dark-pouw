@@ -3,9 +3,16 @@
 // connection at a time. It never receives a secret key or a plaintext activation.
 //
 //   llama-dark-pouw-worker --model m.gguf [--host 127.0.0.1] [--port 0] [--port-file path] [--mode any|stream|zc|lpn]
-//                          [--no-prestage] [--no-gpu] [--threads n] [--inject-fault-call n] [--once] [--verbose]
+//                          [--no-prestage] [--no-gpu] [--gpu-pack|--cpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]
+//                          [--inject-fault-call n] [--once] [--verbose] [--dead-drop]
+//
+// --gpu-pack computes the stream packing blocks on the GPU (default with Metal, opt-in with Vulkan).
+//
+// --dead-drop adds the dead-drop board (dead-drop.h): epochs outlive connections, several clients may stay connected,
+// and --model is optional. With --once the worker exits when its last client has left.
 //
 // Clients are not authenticated: listen on a loopback or private address only.
+#include "dead-drop.h"
 #include "dpw-split.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -15,12 +22,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <vector>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 using namespace dpw;
@@ -50,6 +61,7 @@ struct model_file {
     }
 
     const uint8_t * ptq1(const std::string & name, int64_t k, int64_t n) const {
+        if (!g) return nullptr;
         const int64_t idx = gguf_find_tensor(g, name.c_str());
         const ggml_tensor * t = ggml_get_tensor(meta, name.c_str());
         if (idx < 0 || !t || t->type != GGML_TYPE_PTQ1_0 || t->ne[0] != k || t->ne[1] != n) return nullptr;
@@ -61,7 +73,8 @@ struct model_file {
 
 [[noreturn]] void usage() {
     fprintf(stderr, "usage: llama-dark-pouw-worker --model m.gguf [--host h] [--port p] [--port-file f] [--mode any|stream|zc|lpn]\n"
-                    "       [--no-prestage] [--no-gpu] [--threads n] [--inject-fault-call n] [--once] [--verbose]\n");
+                    "       [--no-prestage] [--no-gpu] [--gpu-pack|--cpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]\n"
+                    "       [--inject-fault-call n] [--once] [--verbose] [--dead-drop]\n");
     exit(2);
 }
 
@@ -70,7 +83,7 @@ struct model_file {
 int main(int argc, char ** argv) {
     std::string model, host = "127.0.0.1", port = "0", port_file;
     miner_options opt;
-    bool use_gpu = true, once = false;
+    bool use_gpu = true, once = false, drop = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto value = [&]() -> std::string {
@@ -84,18 +97,23 @@ int main(int argc, char ** argv) {
         else if (a == "--mode") opt.mode = value();
         else if (a == "--no-prestage") opt.prestage = false;
         else if (a == "--no-gpu") use_gpu = false;
+        else if (a == "--cpu-pack") opt.stream_gpu = false;
+        else if (a == "--gpu-pack") opt.stream_gpu = true;
+        else if (a == "--pack-batch-rows") opt.pack_batch_rows = atoi(value().c_str());
+        else if (a == "--weight-cache-mb") opt.weight_cache_mb = atoi(value().c_str());
         else if (a == "--threads") set_threads(atoi(value().c_str()));
         else if (a == "--inject-fault-call") opt.fault_call = atoll(value().c_str());
         else if (a == "--zc-expand-mb") opt.zc_expand_mb = atoi(value().c_str());
         else if (a == "--once") once = true;
+        else if (a == "--dead-drop") drop = true;
         else if (a == "--verbose") opt.verbose = true;
         else usage();
     }
-    if (model.empty() || (opt.mode != "any" && opt.mode != "stream" && opt.mode != "zc" && opt.mode != "lpn")) usage();
+    if ((model.empty() && !drop) || (opt.mode != "any" && opt.mode != "stream" && opt.mode != "zc" && opt.mode != "lpn")) usage();
     signal(SIGPIPE, SIG_IGN);
 
     model_file mf;
-    if (!mf.open(model.c_str())) {
+    if (!model.empty() && !mf.open(model.c_str())) {
         fprintf(stderr, "dark-pouw worker: cannot read %s\n", model.c_str());
         return 1;
     }
@@ -136,8 +154,8 @@ int main(int argc, char ** argv) {
     getsockname(ls, (sockaddr *) &ss, &sl);
     char svc[16] = {};
     getnameinfo((sockaddr *) &ss, sl, nullptr, 0, svc, sizeof(svc), NI_NUMERICSERV);
-    fprintf(stderr, "dark-pouw worker: %s, mode %s, prestage %d, listening on %s:%s\n", backend.c_str(), opt.mode.c_str(),
-            opt.prestage ? 1 : 0, host.c_str(), svc);
+    fprintf(stderr, "dark-pouw worker: %s, mode %s, prestage %d, stream packing on the %s, listening on %s:%s\n", backend.c_str(), opt.mode.c_str(),
+            opt.prestage ? 1 : 0, g && opt.stream_gpu ? "GPU" : "CPU", host.c_str(), svc);
     if (!port_file.empty()) {
         const std::string tmp = port_file + ".tmp";
         FILE * f = fopen(tmp.c_str(), "w");
@@ -147,33 +165,63 @@ int main(int argc, char ** argv) {
         rename(tmp.c_str(), port_file.c_str());
     }
 
+    dead_drop_store store(opt.verbose);
+    if (drop) opt.drop = &store;
+    // registrations and sessions live as long as their connection
+    struct client {
+        int fd;
+        std::unique_ptr<miner_service> service;
+        uint64_t frames = 0, in_bytes = 0, out_bytes = 0;
+    };
+    std::vector<client> clients;
+    bool served = false;
     for (;;) {
-        const int fd = ::accept(ls, nullptr, nullptr);
-        if (fd < 0) {
+        // without a board the worker takes one connection at a time
+        const bool listening = drop || clients.empty();
+        std::vector<pollfd> fds;
+        for (const client & c : clients) fds.push_back({c.fd, POLLIN, 0});
+        if (listening) fds.push_back({ls, POLLIN, 0});
+        if (::poll(fds.data(), (nfds_t) fds.size(), -1) < 0) {
             if (errno == EINTR) continue;
             return 1;
         }
-        wire_tune_socket(fd);
-        uint64_t frames = 0, in_bytes = 0, out_bytes = 0;
-        {
-            // registrations and sessions live as long as the connection
-            miner_service service(g, backend, [&](const std::string & name, int64_t k, int64_t n) { return mf.ptq1(name, k, n); }, opt);
-            uint32_t type = 0;
-            bytes payload;
-            while (wire_recv(fd, type, payload)) {
-                ++frames;
-                in_bytes += payload.size();
-                uint32_t rt = 0;
-                bytes reply;
-                if (!service.handle(type, payload, rt, reply)) continue;
-                out_bytes += reply.size();
-                if (!wire_send(fd, rt, reply)) break;
+        for (size_t i = clients.size(); i-- > 0;) {
+            if (!fds[i].revents) continue;
+            client & c = clients[i];
+            uint32_t type = 0, rt = 0;
+            bytes payload, reply;
+            bool open = wire_recv(c.fd, type, payload);
+            if (open) {
+                ++c.frames;
+                c.in_bytes += payload.size();
+                if (c.service->handle(type, payload, rt, reply)) {
+                    c.out_bytes += reply.size();
+                    open = wire_send(c.fd, rt, reply);
+                }
+            }
+            if (!open) {
+                ::close(c.fd);
+                fprintf(stderr, "dark-pouw worker: connection closed after %llu frames, %llu bytes in, %llu bytes out\n",
+                        (unsigned long long) c.frames, (unsigned long long) c.in_bytes, (unsigned long long) c.out_bytes);
+                clients.erase(clients.begin() + i);
             }
         }
-        ::close(fd);
-        fprintf(stderr, "dark-pouw worker: connection closed after %llu frames, %llu bytes in, %llu bytes out\n",
-                (unsigned long long) frames, (unsigned long long) in_bytes, (unsigned long long) out_bytes);
-        if (once) break;
+        if (listening && fds.back().revents) {
+            const int fd = ::accept(ls, nullptr, nullptr);
+            if (fd < 0) {
+                if (errno == EINTR || errno == ECONNABORTED) continue;
+                return 1;
+            }
+            wire_tune_socket(fd);
+            if (drop) {
+                // one stalled sender must not hold the others for ever
+                const timeval limit{60, 0};
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
+            }
+            served = true;
+            clients.push_back({fd, std::make_unique<miner_service>(g, backend, [&](const std::string & name, int64_t k, int64_t n) { return mf.ptq1(name, k, n); }, opt)});
+        }
+        if (once && served && clients.empty()) break;
     }
     return 0;
 }

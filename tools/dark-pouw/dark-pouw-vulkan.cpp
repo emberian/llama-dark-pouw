@@ -9,6 +9,7 @@
 // (gpu_mine_plane_begin / gpu_mine_plane_end).
 #include "dark-pouw-gpu.h"
 
+#include <map>
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
@@ -98,6 +99,39 @@ const uint32_t SPV_LPN_SPARSE_CORR[] = {
 };
 const uint32_t SPV_LPN_DENOISE_OPS[] = {
 #include "lpn_denoise_ops.spv.inc"
+};
+const uint32_t SPV_STREAM_COL_256[] = {
+#include "stream_aux_col_n256.spv.inc"
+};
+const uint32_t SPV_STREAM_COL_2048[] = {
+#include "stream_aux_col_n2048.spv.inc"
+};
+const uint32_t SPV_STREAM_COL_4096[] = {
+#include "stream_aux_col_n4096.spv.inc"
+};
+const uint32_t SPV_STREAM_DFT_256[] = {
+#include "stream_aux_dft_n256.spv.inc"
+};
+const uint32_t SPV_STREAM_DFT_2048[] = {
+#include "stream_aux_dft_n2048.spv.inc"
+};
+const uint32_t SPV_STREAM_DFT_4096[] = {
+#include "stream_aux_dft_n4096.spv.inc"
+};
+const uint32_t SPV_STREAM_OUT_256[] = {
+#include "stream_aux_out_n256.spv.inc"
+};
+const uint32_t SPV_STREAM_OUT_2048[] = {
+#include "stream_aux_out_n2048.spv.inc"
+};
+const uint32_t SPV_STREAM_OUT_4096[] = {
+#include "stream_aux_out_n4096.spv.inc"
+};
+const uint32_t SPV_STREAM_SCAN_SCALAR[] = {
+#include "stream_scan_scalar.spv.inc"
+};
+const uint32_t SPV_STREAM_SCAN_DOT4[] = {
+#include "stream_scan_dot4.spv.inc"
 };
 struct spv_ref {
     const uint32_t * code;
@@ -2328,6 +2362,257 @@ bool gpu_lpn_solve_and_denoise(gpu_ctx * c, gpu_weight * gw, int64_t m, int64_t 
                                double & mine_gpu_ms, double & denoise_gpu_ms, std::string & err) {
     return gpu_lpn_solve_and_denoise_begin(c, gw, m, k, n, rows, h, a, a1, pl, fr, el, er, target, err) &&
            gpu_lpn_solve_and_denoise_end(c, y, st, mine_gpu_ms, denoise_gpu_ms, err);
+}
+
+// ---------------------------------------------------------------- StreamReinsPIRe compute
+
+struct stream_pipe {
+    VkShaderModule sm = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkDescriptorSet dset = VK_NULL_HANDLE;
+};
+
+// A second logical device on the physical device of the miner context. `c` carries the members that the buffer and
+// submission helpers use; gpu_free releases it.
+struct stream_dev {
+    gpu_ctx * c = nullptr;
+    std::map<std::pair<int, int>, stream_pipe> pipes; // (kernel, ring degree)
+    VkQueryPool qpool = VK_NULL_HANDLE;
+    buf down;
+};
+
+struct stream_buf {
+    stream_dev * d = nullptr;
+    buf b;
+};
+
+void stream_dev_close(stream_dev * d) {
+    if (!d) return;
+    gpu_ctx * c = d->c;
+    if (c->dev) {
+        vkDeviceWaitIdle(c->dev);
+        for (auto & kv : d->pipes) {
+            stream_pipe & p = kv.second;
+            if (p.pipe) vkDestroyPipeline(c->dev, p.pipe, nullptr);
+            if (p.sm) vkDestroyShaderModule(c->dev, p.sm, nullptr);
+            if (p.pl) vkDestroyPipelineLayout(c->dev, p.pl, nullptr);
+            if (p.dsl) vkDestroyDescriptorSetLayout(c->dev, p.dsl, nullptr);
+        }
+        if (d->qpool) vkDestroyQueryPool(c->dev, d->qpool, nullptr);
+        buf_free(c, d->down);
+    }
+    gpu_free(c);
+    delete d;
+}
+
+stream_dev * stream_dev_open(gpu_ctx * parent, std::string & err) {
+    if (!parent) {
+        err = "no Vulkan context";
+        return nullptr;
+    }
+    stream_dev * d = new stream_dev();
+    gpu_ctx * c = d->c = new gpu_ctx();
+    auto fail = [&](const std::string & e) -> stream_dev * {
+        err = e;
+        stream_dev_close(d);
+        return nullptr;
+    };
+    c->phys = parent->phys;
+    c->memp = parent->memp;
+    c->qfam = parent->qfam;
+    c->ts_period_ns = parent->ts_period_ns;
+    c->dot4 = parent->dot4;
+    const float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    qci.queueFamilyIndex = c->qfam;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+    VkPhysicalDeviceVulkan13Features e13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    e13.shaderIntegerDotProduct = VK_TRUE;
+    VkPhysicalDeviceFeatures2 e2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    if (c->dot4) e2.pNext = &e13;
+    e2.features.shaderInt64 = VK_TRUE;
+    std::vector<const char *> exts;
+    if (vk_has_dev_ext(c->phys, "VK_KHR_portability_subset")) exts.push_back("VK_KHR_portability_subset");
+    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    dci.pNext = &e2;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = (uint32_t) exts.size();
+    dci.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
+    VkResult r = vkCreateDevice(c->phys, &dci, nullptr, &c->dev);
+    if (r != VK_SUCCESS) return fail(vkerr("vkCreateDevice (stream)", r));
+    vkGetDeviceQueue(c->dev, c->qfam, 0, &c->queue);
+    VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    cpci.queueFamilyIndex = c->qfam;
+    vkCreateCommandPool(c->dev, &cpci, nullptr, &c->cpool);
+    VkCommandBufferAllocateInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cbi.commandPool = c->cpool;
+    cbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbi.commandBufferCount = 1;
+    vkAllocateCommandBuffers(c->dev, &cbi, &c->cb);
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    vkCreateFence(c->dev, &fci, nullptr, &c->fence);
+    VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qpi.queryCount = 2;
+    vkCreateQueryPool(c->dev, &qpi, nullptr, &d->qpool);
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 128};
+    VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpi.maxSets = 32;
+    dpi.poolSizeCount = 1;
+    dpi.pPoolSizes = &ps;
+    r = vkCreateDescriptorPool(c->dev, &dpi, nullptr, &c->dpool);
+    if (r != VK_SUCCESS) return fail(vkerr("vkCreateDescriptorPool (stream)", r));
+    return d;
+}
+
+stream_buf * stream_buf_new(stream_dev * d, size_t bytes, std::string & err) {
+    stream_buf * s = new stream_buf();
+    s->d = d;
+    if (!buf_ensure(d->c, s->b, bytes, false, err)) {
+        delete s;
+        return nullptr;
+    }
+    return s;
+}
+
+void stream_buf_free(stream_buf * s) {
+    if (!s) return;
+    buf_free(s->d->c, s->b);
+    delete s;
+}
+
+bool stream_buf_write(stream_buf * s, const void * data, size_t len, std::string & err) {
+    return len <= s->b.size && upload_now(s->d->c, s->b, data, len, err);
+}
+
+bool stream_buf_read(stream_buf * s, void * data, size_t len, std::string & err) {
+    stream_dev * d = s->d;
+    gpu_ctx * c = d->c;
+    if (len > s->b.size || !buf_ensure(c, d->down, len, true, err)) return false;
+    begin_cb(c->cb);
+    barrier(c->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    VkBufferCopy cp{0, 0, (VkDeviceSize) len};
+    vkCmdCopyBuffer(c->cb, s->b.b, d->down.b, 1, &cp);
+    barrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    vkEndCommandBuffer(c->cb);
+    if (!submit_wait(c, err)) return false;
+    memcpy(data, d->down.map, len);
+    return true;
+}
+
+static stream_pipe * stream_pipeline(stream_dev * d, stream_kernel k, int ring_n, uint32_t n_bind, std::string & err) {
+    const auto key = std::make_pair((int) k, ring_n);
+    const auto it = d->pipes.find(key);
+    if (it != d->pipes.end()) return &it->second;
+    gpu_ctx * c = d->c;
+    spv_ref spv{nullptr, 0};
+#define DPW_STREAM_SPV(name) spv = spv_ref{name, sizeof(name)}
+    if (k == SK_SCAN) {
+        if (c->dot4) DPW_STREAM_SPV(SPV_STREAM_SCAN_DOT4); else DPW_STREAM_SPV(SPV_STREAM_SCAN_SCALAR);
+    } else if (k == SK_COL) {
+        if (ring_n == 256) DPW_STREAM_SPV(SPV_STREAM_COL_256);
+        if (ring_n == 2048) DPW_STREAM_SPV(SPV_STREAM_COL_2048);
+        if (ring_n == 4096) DPW_STREAM_SPV(SPV_STREAM_COL_4096);
+    } else if (k == SK_DFT) {
+        if (ring_n == 256) DPW_STREAM_SPV(SPV_STREAM_DFT_256);
+        if (ring_n == 2048) DPW_STREAM_SPV(SPV_STREAM_DFT_2048);
+        if (ring_n == 4096) DPW_STREAM_SPV(SPV_STREAM_DFT_4096);
+    } else {
+        if (ring_n == 256) DPW_STREAM_SPV(SPV_STREAM_OUT_256);
+        if (ring_n == 2048) DPW_STREAM_SPV(SPV_STREAM_OUT_2048);
+        if (ring_n == 4096) DPW_STREAM_SPV(SPV_STREAM_OUT_4096);
+    }
+#undef DPW_STREAM_SPV
+    if (!spv.code) {
+        err = "no stream kernel for this ring degree";
+        return nullptr;
+    }
+    VkPhysicalDeviceProperties pr{};
+    vkGetPhysicalDeviceProperties(c->phys, &pr);
+    if (k != SK_SCAN && (size_t) ring_n * 8 > pr.limits.maxComputeSharedMemorySize) {
+        err = "this device has too little shared memory for ring degree " + std::to_string(ring_n);
+        return nullptr;
+    }
+    stream_pipe p;
+    VkDescriptorSetLayoutBinding lb[8];
+    for (uint32_t i = 0; i < n_bind; ++i) lb[i] = VkDescriptorSetLayoutBinding{i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dli.bindingCount = n_bind;
+    dli.pBindings = lb;
+    vkCreateDescriptorSetLayout(c->dev, &dli, nullptr, &p.dsl);
+    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES_16};
+    VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &p.dsl;
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &pcr;
+    vkCreatePipelineLayout(c->dev, &pli, nullptr, &p.pl);
+    VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    smi.codeSize = spv.bytes;
+    smi.pCode = spv.code;
+    VkResult r = vkCreateShaderModule(c->dev, &smi, nullptr, &p.sm);
+    VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    cpi.stage = VkPipelineShaderStageCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = p.sm;
+    cpi.stage.pName = "main";
+    cpi.layout = p.pl;
+    if (r == VK_SUCCESS) r = vkCreateComputePipelines(c->dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &p.pipe);
+    VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    dai.descriptorPool = c->dpool;
+    dai.descriptorSetCount = 1;
+    dai.pSetLayouts = &p.dsl;
+    if (r == VK_SUCCESS) r = vkAllocateDescriptorSets(c->dev, &dai, &p.dset);
+    stream_pipe & kept = d->pipes[key] = p;
+    if (r != VK_SUCCESS) {
+        err = vkerr("stream pipeline", r);
+        return nullptr;
+    }
+    return &kept;
+}
+
+bool stream_dispatch(stream_dev * d, stream_kernel k, int ring_n, const std::vector<stream_buf *> & bufs, const uint32_t push[4],
+                     uint32_t gx, uint32_t gy, double * ms, std::string & err) {
+    gpu_ctx * c = d->c;
+    const uint32_t nb = (uint32_t) bufs.size();
+    stream_pipe * p = stream_pipeline(d, k, ring_n, nb, err);
+    if (!p || !p->pipe) return false;
+    VkDescriptorBufferInfo dbi[8];
+    VkWriteDescriptorSet wr[8];
+    for (uint32_t i = 0; i < nb; ++i) {
+        dbi[i] = VkDescriptorBufferInfo{bufs[i]->b.b, 0, VK_WHOLE_SIZE};
+        wr[i] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        wr[i].dstSet = p->dset;
+        wr[i].dstBinding = i;
+        wr[i].descriptorCount = 1;
+        wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wr[i].pBufferInfo = &dbi[i];
+    }
+    vkUpdateDescriptorSets(c->dev, nb, wr, 0, nullptr);
+    begin_cb(c->cb);
+    vkCmdResetQueryPool(c->cb, d->qpool, 0, 2);
+    barrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
+    vkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pl, 0, 1, &p->dset, 0, nullptr);
+    vkCmdPushConstants(c->cb, p->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES_16, push);
+    vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, d->qpool, 0);
+    vkCmdDispatch(c->cb, gx, gy, 1);
+    vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, d->qpool, 1);
+    vkEndCommandBuffer(c->cb);
+    if (!submit_wait(c, err)) return false;
+    if (ms) {
+        uint64_t tsv[2] = {0, 0};
+        if (vkGetQueryPoolResults(c->dev, d->qpool, 0, 2, sizeof(tsv), tsv, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+            *ms += (double) (tsv[1] - tsv[0]) * c->ts_period_ns * 1e-6;
+        }
+    }
+    return true;
 }
 
 } // namespace dpw

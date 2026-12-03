@@ -1,0 +1,100 @@
+// One workgroup per column i of output block jb: the mask polynomial f_i = n^{-1} sum_b a_b w~_{b, jb n + i} mod q
+// (forward NTT of each weight polynomial, accumulation against the A spectra, two inverse NTTs, limb recombination),
+// then the aux spectrum of one centered limb of f_i, written transposed: S[slot N + i].
+// Weights are packed int8 (wp[(k / 4) ncols + col]) or int16 (wp[(k / 2) ncols + col]). The A spectra are Montgomery
+// residues in natural slot order: aspec[(2 b + limb) N + slot].
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "stream_common.glsl"
+
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 1) writeonly buffer SB { uint64_t S[]; };
+layout(set = 0, binding = 2) readonly buffer WB { uint wp[]; };
+layout(set = 0, binding = 3) readonly buffer AB { uint64_t aspec[]; };
+layout(push_constant) uniform Push {
+    uint jb;
+    uint ncols;
+    uint kdim;
+    uint mode; // bit 0: limb, bit 1: int16 weights
+} pc;
+
+int wval(uint col, uint k) {
+    if (col >= pc.ncols || k >= pc.kdim) {
+        return 0;
+    }
+    if ((pc.mode & 2u) != 0u) {
+        return bitfieldExtract(int(wp[(k >> 1) * pc.ncols + col]), int((k & 1u) * 16u), 16);
+    }
+    return bitfieldExtract(int(wp[(k >> 2) * pc.ncols + col]), int((k & 3u) * 8u), 8);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint i = gl_WorkGroupID.x;
+    uint col = pc.jb * N + i;
+    uint64_t fq[EPC];
+
+    if (col >= pc.ncols) {
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            fq[q] = 0ul;
+        }
+    } else {
+        uint nb = (pc.kdim + N - 1u) / N;
+        uint64_t alo[EPC], ahi[EPC];
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            alo[q] = 0ul;
+            ahi[q] = 0ul;
+        }
+        for (uint b = 0u; b < nb; ++b) {
+            barrier();
+            [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+                uint idx = t + WG * q;
+                uint c = idx == 0u ? 0u : N - idx;
+                int64_t v = int64_t(wval(col, b * N + c));
+                sh[rev(idx)] = mul_tw(to_aux(idx == 0u ? v : -v), 2u * idx);
+            }
+            cyc(false, t);
+            [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+                uint j = t + WG * q;
+                uint64_t w = sh[j];
+                alo[q] = addp(alo[q], montmul(aspec[(2u * b) * N + j], w));
+                ahi[q] = addp(ahi[q], montmul(aspec[(2u * b + 1u) * N + j], w));
+            }
+        }
+        for (uint limb = 0u; limb < 2u; ++limb) {
+            barrier();
+            [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+                sh[rev(t + WG * q)] = limb == 0u ? alo[q] : ahi[q];
+            }
+            cyc(true, t);
+            [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+                uint idx = t + WG * q;
+                uint64_t c = uint64_t(cen_aux(mul_tw(sh[idx], TW_POST + 2u * idx)));
+                if (limb == 0u) {
+                    alo[q] = c;
+                } else {
+                    ahi[q] = c;
+                }
+            }
+        }
+        uint64_t ninv = tab[TW_NINVQ];
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            uint64_t s = addq(signed_to_q(int64_t(alo[q])), mulq27(signed_to_q(int64_t(ahi[q]))));
+            fq[q] = mulq(s, ninv);
+        }
+    }
+
+    barrier();
+    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+        uint idx = t + WG * q;
+        int64_t c = fq[q] > (QS >> 1) ? int64_t(fq[q]) - int64_t(QS) : int64_t(fq[q]);
+        int64_t lo = int64_t(uint64_t(c + (1l << 26)) & M27) - (1l << 26);
+        int64_t hi = (c - lo) >> 27;
+        sh[rev(idx)] = mul_tw(to_aux((pc.mode & 1u) != 0u ? hi : lo), 2u * idx);
+    }
+    cyc(false, t);
+    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+        uint j = t + WG * q;
+        S[j * N + i] = sh[j];
+    }
+}

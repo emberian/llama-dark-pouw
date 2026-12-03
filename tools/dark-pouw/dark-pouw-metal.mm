@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 
 #include <cstring>
+#include <map>
 
 #include "dark-pouw-metal-src.h"
 
@@ -1121,6 +1122,120 @@ bool gpu_lpn_solve_and_denoise(gpu_ctx * ctx, gpu_weight * gw, int64_t m, int64_
             s.sv = (uint8_t) (gb[q].s % 8);
             st.merge(s);
         }
+        return true;
+    }
+}
+
+} // namespace dpw
+
+namespace dpw {
+
+// ---------------------------------------------------------------- StreamReinsPIRe compute
+
+struct stream_dev {
+    id<MTLDevice> dev;
+    id<MTLCommandQueue> queue;
+    std::map<std::pair<int, int>, id<MTLComputePipelineState>> pso; // (kernel, ring degree)
+};
+
+struct stream_buf {
+    id<MTLBuffer> buf;
+};
+
+stream_dev * stream_dev_open(gpu_ctx * ctx, std::string & err) {
+    @autoreleasepool {
+        if (!ctx) {
+            err = "no Metal context";
+            return nullptr;
+        }
+        stream_dev * d = new stream_dev();
+        d->dev = ctx->dev;
+        d->queue = [ctx->dev newCommandQueue];
+        return d;
+    }
+}
+
+void stream_dev_close(stream_dev * d) { delete d; }
+
+stream_buf * stream_buf_new(stream_dev * d, size_t bytes, std::string & err) {
+    @autoreleasepool {
+        id<MTLBuffer> b = [d->dev newBufferWithLength:std::max<size_t>((bytes + 15) / 16 * 16, 16) options:MTLResourceStorageModeShared];
+        if (!b) {
+            err = "Metal stream buffer allocation failed";
+            return nullptr;
+        }
+        stream_buf * s = new stream_buf();
+        s->buf = b;
+        return s;
+    }
+}
+
+void stream_buf_free(stream_buf * b) { delete b; }
+
+bool stream_buf_write(stream_buf * b, const void * data, size_t len, std::string & err) {
+    if (len > b->buf.length) {
+        err = "Metal stream buffer overflow";
+        return false;
+    }
+    memcpy(b->buf.contents, data, len);
+    return true;
+}
+
+bool stream_buf_read(stream_buf * b, void * data, size_t len, std::string & err) {
+    if (len > b->buf.length) {
+        err = "Metal stream buffer overflow";
+        return false;
+    }
+    memcpy(data, b->buf.contents, len);
+    return true;
+}
+
+static id<MTLComputePipelineState> stream_pso(stream_dev * d, stream_kernel k, int ring_n, std::string & err) {
+    const auto key = std::make_pair((int) k, ring_n);
+    const auto it = d->pso.find(key);
+    if (it != d->pso.end()) return it->second;
+    static NSString * const names[SK_COUNT] = {@"stream_aux_col", @"stream_aux_dft", @"stream_aux_out", @"stream_scan"};
+    const int n = ring_n ? ring_n : 256;
+    int logn = 0;
+    while ((1 << logn) < n) ++logn;
+    NSError * e = nil;
+    MTLCompileOptions * opt = [MTLCompileOptions new];
+    opt.preprocessorMacros = @{@"DPW_N" : @(n), @"DPW_LOGN" : @(logn)};
+    id<MTLLibrary> lib = [d->dev newLibraryWithSource:[NSString stringWithUTF8String:DPW_STREAM_METAL_SRC] options:opt error:&e];
+    if (!lib) {
+        err = std::string("stream library: ") + [[e description] UTF8String];
+        return nil;
+    }
+    id<MTLComputePipelineState> pso = make_pso(d->dev, lib, names[k], err);
+    if (!pso) return nil;
+    const NSUInteger width = k == SK_SCAN ? 64 : 256;
+    if (pso.maxTotalThreadsPerThreadgroup < width) {
+        err = "stream pipeline allows too few threads per threadgroup";
+        return nil;
+    }
+    d->pso[key] = pso;
+    return pso;
+}
+
+bool stream_dispatch(stream_dev * d, stream_kernel k, int ring_n, const std::vector<stream_buf *> & bufs, const uint32_t push[4],
+                     uint32_t gx, uint32_t gy, double * ms, std::string & err) {
+    @autoreleasepool {
+        id<MTLComputePipelineState> pso = stream_pso(d, k, ring_n, err);
+        if (!pso) return false;
+        id<MTLCommandBuffer> cb = [d->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBytes:push length:16 atIndex:0];
+        for (size_t i = 0; i < bufs.size(); ++i) [enc setBuffer:bufs[i]->buf offset:0 atIndex:i + 1];
+        [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(k == SK_SCAN ? 64 : 256, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            err = std::string("Metal stream kernel failed: ") + (cb.error ? [[cb.error description] UTF8String] : "?");
+            return false;
+        }
+        if (ms) *ms += (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
         return true;
     }
 }

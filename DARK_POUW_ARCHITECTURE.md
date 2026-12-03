@@ -174,30 +174,74 @@ C++ form of `stream_reinspire.rs` (hfhss): block-negacyclic public matrix over `
 
 As in the current Rust module, the query is native mod `q` (54 bits per entry up), so `b* = B W + H'(W) vec(ksk)` is linear in what the client sent and the answer is `b*` alone. The client's sketch (4 secret probes `rho` over `Z_q`, with `W rho` and `H'^T rho` computed once from `W`, plus the public masks `A1, A2`) checks it without reading `W` again and before reading `s`; a wrong answer passes one probe with probability `1/q`, and one rejection retires the sketch. There is no modulus switch and so no rounding term in the noise budget. This is the relation of the Rust `DirectStreamSketch`, whose completeness and soundness are stated in hfhss (`direct_complete`, `direct_sound` in `lean/Hfhss/StreamReinsPire.lean`); the C++ code is not itself verified against it, and unlike the Rust response it carries no Merkle root over `Y`.
 
-The worker's work splits into `Y = B W` (GPU, 7-bit limbs through the `PTQ1_0` int8 GEMM, compared with the CPU product on first use) and `H' vec(ksk)` (CPU: mask polynomials, two Horner chains, then a per-row accumulation in the NTT domain). The second part needs only the key, so the worker computes it for the registered groups as soon as a session key arrives, and the client sends the next one-row session key when a pass has used every group (`DPW_STREAM_PRESTAGE=0`, `--no-prestage` disable this). Sibling weights share one query per `K`-chunk. The client picks the fewest `K`-chunks whose window admits `|x| = 127` on a row with RMS `max/8` (`DPW_STREAM_CHUNKS` forces a count) and lowers a row's sup when its window requires it.
+The worker's work splits into `Y = B W` (GPU) and `H' vec(ksk)`: per output block the mask polynomials and chain inputs, then two public Horner chains and a per-row accumulation in the NTT domain. The second part needs only the key, so the worker computes it for the registered groups as soon as a session key arrives, and the client sends the next one-row session key when a pass has used every group (`DPW_STREAM_PRESTAGE=0`, `--no-prestage` disable this). Sibling weights share one query per `K`-chunk. The client picks the fewest `K`-chunks whose window admits `|x| = 127` on a row with RMS `max/8` (`DPW_STREAM_CHUNKS` forces a count) and lowers a row's sup when its window requires it.
 
-Layer 0 of `Ternary-Bonsai-2.5-27B` (70 routed calls, prompt plus 6 greedy tokens), client and worker as two processes on one Strix Halo box (24 threads, RDNA3.5 RADV worker, CPU client), exact greedy tokens of the unhooked run in all three rows:
+**GPU packing (`stream-gpu.{h,cpp}`, `stream_*.comp`, `dark-pouw-stream.metal`).** The mask polynomials, their limb spectra, the column DFT and the inverse transforms run on the device (the Metal and Vulkan form of the hfhss `shaders/stream` kernels, built for ring degrees 256, 2048 and 4096, int8 and int16 weights), while the CPU runs the chains of the previous blocks. A scan kernel (`Y = B W mod q` for any int8 weight) serves chunks that the `PTQ1_0` int8 GEMM cannot hold. When several sessions wait for one sibling group, the worker packs all of them in one pass (`--pack-batch-rows`, default 256): the block work depends on the public weight alone. A single client sends one session at a time, so its runs do not batch.
 
-| Profile | `K`-chunks (max) | Session key / row | Client sketch (build, state) | `b*` down, whole run (with `Y`,`Z`) | Rel. `L2` error mean / max | Layer-0 time per pass (sum of query round trips) |
-|---|---:|---:|---:|---:|---:|---:|
-| `Everyday80` | 8 | 54 KiB | 51-59 s, 14.6 MB | **13.9 MiB** (28.9 MiB) | 0.026 / 0.052 | 26-28 s |
-| `Everyday80`, `DPW_STREAM_CHUNKS=1` | 1 | 54 KiB | 24 s, 5.8 MB | **5.1 MiB** (10.7 MiB) | 0.076 / 0.168 | 11.5 s |
-| `Standard128` | 8 | 108 KiB | 253 s, 34.6 MB | **29.1 MiB** (55.4 MiB) | 0.037 / 0.092 | 137 s |
+`llama-dark-pouw-test-stream --profiles` compares the GPU pack with the CPU element for element (mod `q`), with the public masks and the scan, at `n = 256`, `2048` and `4096`; all are equal on Apple M2 Max (Metal), MoltenVK and Radeon 890M (RADV), and RADV reports no VGPR or SGPR spill and no scratch for any pipeline of that run. `K = 5120`, outputs 10240 (int8) and one block (int16), kernels warm:
 
-Per query, `Everyday80` default (mean over one 5-row prefill and six 1-row decode passes):
+| Device | Profile | Rows | Blocks | CPU pack | GPU pack (of which device) |
+|---|---|---:|---:|---:|---:|
+| M2 Max, Metal | `Everyday80` | 1 | 6 | 1203 ms | 438 ms (118 ms) |
+| M2 Max, Metal | `Everyday80` | 8 | 6 | 1355 ms | 681 ms (116 ms) |
+| M2 Max, Metal | `Standard128` | 1 | 4 | 3291 ms | 1855 ms (1106 ms) |
+| Radeon 890M, RADV | `Everyday80` | 1 | 6 | 2178 ms | 1377 ms (516 ms) |
+| Radeon 890M, RADV | `Everyday80` | 8 | 6 | 2551 ms | 1656 ms (460 ms) |
+| Radeon 890M, RADV | `Standard128` | 1 | 4 | 6598 ms | 4808 ms (1519 ms) |
+
+With the chain inputs on the device, the CPU chains are most of what remains. A separate fix matters as much on Apple: the Montgomery constant of the C++ packing was recomputed for every coefficient under clang, and as a compile-time constant the CPU pack of two blocks fell from 2719 ms to 395 ms (`Everyday80`) and from 10.7 s to 1.6 s (`Standard128`), the client sketch from 2.8 s to 0.49 s and from 11.2 s to 2.2 s. GCC had folded the constant, and CPU times on Linux are unchanged.
+
+**Open: transient wrong blocks on RADV.** On the Radeon 890M the GPU engine sometimes returns one wrong output block. With the engine run alone beside scans, 1 block in about 20000 to 40000 differs (once by exactly `2^32` in the affected words, once by less than `2^27` across a whole block); the same block recomputed is right and a second readback is identical. Of eight layer-0 `Everyday80` and `Standard128` runs with GPU packing and no CPU recheck, five completed and three aborted this way; every wrong answer was refused by the client sketch before a secret read. 40000 blocks and the production runs on Metal showed none. The cause is not established (the machine also had another compute process on its GPU, and no second AMD GPU was available as a control). The worker therefore packs on the GPU by default only with Metal; `--gpu-pack` opts in on Vulkan.
+
+Layer 0 of `Ternary-Bonsai-2.5-27B` (70 routed calls, prompt plus 6 greedy tokens), client and worker as two processes on one machine, exact greedy tokens of the unhooked run in every completed row. Time per pass is the sum of query round trips over 7 passes.
+
+| Machine, packing | Profile | `K`-chunks (max) | Session key / row | Client sketch (build, state) | `b*` down, whole run (with `Y`,`Z`) | Rel. `L2` error mean / max | Time per pass |
+|---|---|---:|---:|---:|---:|---:|---:|
+| M2 Max, Metal GPU | `Everyday80` | 8 | 54 KiB | 32 s, 14.6 MB | **13.9 MiB** (28.9 MiB) | 0.026 / 0.052 | **5.2 s** |
+| M2 Max, Metal GPU | `Standard128` | 8 | 108 KiB | 131 s, 34.6 MB | **29.1 MiB** (55.4 MiB) | 0.037 / 0.092 | **38 s** |
+| Radeon 890M + 24 threads, CPU (before this change) | `Everyday80` | 8 | 54 KiB | 51-59 s | 13.9 MiB | 0.026 / 0.052 | 26-28 s |
+| same, CPU (before) | `Everyday80`, `DPW_STREAM_CHUNKS=1` | 1 | 54 KiB | 24 s, 5.8 MB | 5.1 MiB (10.7 MiB) | 0.076 / 0.168 | 11.5 s |
+| same, `--gpu-pack` | `Everyday80` | 8 | 54 KiB | 47 s | 13.9 MiB | 0.026 / 0.052 | **11.4-12.2 s** |
+| same, CPU (before) | `Standard128` | 8 | 108 KiB | 253 s, 34.6 MB | 29.1 MiB (55.4 MiB) | 0.037 / 0.092 | 137 s |
+| same, `--gpu-pack` | `Standard128` | 8 | 108 KiB | 206 s, 34.6 MB | 29.1 MiB (55.4 MiB) | 0.037 / 0.092 | **69 s** |
+
+Per query, `Everyday80` on the M2 Max (mean over one 5-row prefill and six 1-row decode passes):
 
 | Sibling group | Up | `b*` down | With `Y`,`Z` | Unpacked LWE (`n+1` residues per output) | Round trip | of which GPU scan | Client verify + decrypt |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `attn_qkv`+`attn_gate` | 57.9 KiB | 370 KiB | 809 KiB | 741 MiB | 5.4 s | 26 ms | 9 ms |
-| `ssm_out` | 69.4 KiB | 278 KiB | 552 KiB | 463 MiB | 4.3 s | 7 ms | 12 ms |
-| `ffn_gate`+`ffn_up` | 57.9 KiB | 833 KiB | 1766 KiB | 1575 MiB | 11.7 s | 33 ms | 26 ms |
-| `ffn_down` | 197 KiB | 556 KiB | 1104 KiB | 926 MiB | 6.9 s | 22 ms | 10 ms |
+| `attn_qkv`+`attn_gate` | 57.9 KiB | 370 KiB | 809 KiB | 741 MiB | 0.61 s | 20 ms | 8 ms |
+| `ssm_out` | 69.4 KiB | 278 KiB | 552 KiB | 463 MiB | 0.76 s | 13 ms | 6 ms |
+| `ffn_gate`+`ffn_up` | 57.9 KiB | 833 KiB | 1766 KiB | 1575 MiB | 2.2 s | 26 ms | 13 ms |
+| `ffn_down` | 197 KiB | 556 KiB | 1104 KiB | 926 MiB | 1.7 s | 22 ms | 12 ms |
 
-The round trip is almost entirely the wait for the CPU packing: the client's own work between queries is far shorter than the packing, so computing ahead hides little of it. That packing is the bottleneck of this mode; GPU kernels for the mask polynomials and chain inputs (which the Rust crate has on Vulkan) are not ported. More chunks buy precision at proportionally more packing and downlink.
+The round trip is still mostly the wait for the packing. More chunks buy precision at proportionally more packing and downlink.
 
-`tools/dark-pouw/test-split-worker-e2e.sh <build> <model>` runs `stream` (insecure `n = 64`), `rlwe` (insecure `24,64`) and `lpn` in one process and split, and requires equal greedy tokens (also equal to the unhooked run), equal measured error, all settlements passing, and for `llama-dark-pouw-worker --inject-fault-call 5` an abort before decryption (`zc_sk_reads on this query = 0`; for LPN, rejection before unmasking). It passes on Apple M2 Max (Metal) and on Strix Halo (RADV). `DPW_E2E_PROFILES="ev80 std128"` adds the production stream runs. `llama-dark-pouw-test-stream [--profiles]` covers exact recovery, tampered `b*` and query rejection with no secret read, one use per (row, layer), the GPU limb scan against the CPU, and the wire packing.
+`tools/dark-pouw/test-split-worker-e2e.sh <build> <model>` runs `stream` (insecure `n = 64`), `rlwe` (insecure `24,64`) and `lpn` in one process and split, and requires equal greedy tokens (also equal to the unhooked run), equal measured error, all settlements passing, and for `llama-dark-pouw-worker --inject-fault-call 5` an abort before decryption (`zc_sk_reads on this query = 0`; for LPN, rejection before unmasking). It passes on Apple M2 Max (Metal) and on Strix Halo (RADV). `DPW_E2E_PROFILES="ev80 std128"` adds the production stream runs. `llama-dark-pouw-test-stream [--profiles]` covers exact recovery, tampered `b*` and query rejection with no secret read, one use per (row, layer), the GPU limb scan against the CPU, the GPU packing engine against the CPU, three sessions packed in one pass, and the wire packing.
 
 Across a network: an Apple M2 Max Metal client against the RDNA3.5 RADV worker, over a Wi-Fi LAN through an SSH port forward (ping 4 ms minimum, about 60-80 ms mean), generates the exact tokens of the client's own unhooked run in `stream` (`Everyday80`, and insecure `n = 64`), `rlwe` and `lpn`. The `Everyday80` run moved 3.3 MiB up and 13.9 MiB down for layer 0; each query's round trip exceeded the worker's wait plus scan by about 0.2-0.3 s.
+
+### Dead-drop board and PIR pickup (`llama-dark-pouw-worker --dead-drop`, `dead-drop.{h,cpp}`)
+
+A finished job leaves its sealed output in one of `B <= 16384` slots of an epoch (record 4 KiB or 16 KiB: nonce, TurboSHAKE256 keystream and tag under a 32 byte key the job owner chose; assembled here, no external review). Writers `OPEN` an epoch, `PUT` records and `SEAL` it; a sealed epoch is a public `B x R/2` int16 matrix. A client fetches slot `r*` later with one StreamReinsPIRe query: a fresh one-row session key and the encryption of the unit vector `e_{r*}`. The mirror sees an RLWE ciphertext of fixed size; which slot it holds is hidden under the profile's RLWE assumption (the Rust estimates; not re-estimated for these shapes). Delta and the noise bound come from the worst possible column, so they do not depend on the board.
+
+The inference sketch is built from the whole weight, which here is the whole board, so the client accepts an answer before reading `s` in one of two ways:
+
+- **agree**: the identical query goes to two or more mirrors of the epoch, and `b*` and the public masks `A1, A2` must be byte for byte equal. Sound when one of the queried mirrors is honest; the client holds no board data.
+- **sketch**: a client that has the board (an auditor) checks `b*` with secret probes. Sound against every mirror, at the cost of one pass over the board.
+
+A client that has neither a second mirror nor the board is refused. A check of one mirror against a short epoch commitment (the hfhss `request_ceremony` RAA verifier) is not ported. The worker has no access control: anyone who can connect can open epochs and take slots, and it keeps the 4 newest epoch ids.
+
+The worker builds the chain state of the epoch at `SEAL` and keeps it (`B`-independent: 512 MiB for 16 KiB records at `Everyday80`, 1 GiB at `Standard128`, a quarter of that for 4 KiB at `Everyday80`). A pickup is then one `b D` scan and one per-key accumulation over that state, on the CPU, and its time is that memory traffic. 1024 slots:
+
+| Machine | Profile, record | Query up | `b*` down (+ masks) | Seal | Server scan + pack | Client encrypt / check / decrypt |
+|---|---|---:|---:|---:|---:|---:|
+| M2 Max | `Everyday80`, 4 KiB | 60.8 KiB | 13.5 KiB (27 KiB) | 0.30 s | 0.5 + 9 ms | 1.4 / 0.01 / 0.3 ms |
+| M2 Max | `Everyday80`, 16 KiB | 60.8 KiB | 54 KiB (108 KiB) | 0.34-0.57 s | 1-2 + 26-39 ms | 1.3 / 0.02 / 0.5 ms |
+| M2 Max | `Standard128`, 16 KiB | 114.8 KiB | 54 KiB (108 KiB) | 1.5 s | 1.2 + 56 ms | 2.7 / 0.02 / 0.5 ms |
+| Radeon 890M + 24 threads | `Everyday80`, 16 KiB | 60.8 KiB | 54 KiB (108 KiB) | 1.2 s (GPU) | 0.6 + 48 ms | 4 / 0.03 / 1.7 ms |
+| Radeon 890M + 24 threads | `Standard128`, 16 KiB | 114.8 KiB | 54 KiB (108 KiB) | 3.8 s (GPU) | 0.6 + 110 ms | 8 / 0.03 / 3 ms |
+
+The sketch check takes under 0.5 ms once built. `llama-dark-pouw-test-dead-drop-pir [--profiles]` covers sealing, both checks, wrong key, wrong board, a lone mirror, and a mirror that flips one bit (refused, `sk_reads = 0`); `tools/dark-pouw/test-dead-drop-pir.sh <build>` runs it against two worker processes, writing on one connection and picking up on a later one. `--once` with `--dead-drop` exits when the last client leaves.
 
 ### Multi-GPU discovery & zero-download `--synthetic` benchmark
 
