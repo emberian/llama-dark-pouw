@@ -15,7 +15,7 @@ Both `Compact-MLWE` and `LPN-PoUW` support **`Standard128`** (`DPW_SECURITY=128`
 `llama-dark-pouw-worker` holds only the public `PTQ1_0` GGUF weights on Metal or Vulkan and answers over one persistent binary TCP connection. With `DPW_WORKER_ENDPOINT=host:port` the hooked `llama-completion` keeps embeddings, norms, attention, KV cache, SwiGLU, the output head and all keys, and sends routed matmuls to the worker as ciphertexts. Three schemes run split: `DPW_UNMASK=stream`, `DPW_UNMASK=rlwe` and `DPW_SCHEME=lpn`. Each generates the same greedy tokens as in one process, including with a Metal client and a Vulkan worker across a LAN, and a bit flipped by the worker aborts the client before it decrypts.
 
 ### Zero-Custodian StreamReinsPIRe (`DPW_UNMASK=stream`, `stream-reinspire.{h,cpp}`)
-One session key per row (`Everyday80` `n = 2048`, 54 KiB, the default for this mode; `DPW_SECURITY=128` for `Standard128`, 108 KiB), no hint stored by the worker, and an answer of packed `b*` alone, which the client checks with a private sketch before reading its secret. The worker computes the key-dependent part ahead of the queries. The matmul and the packing blocks run on the GPU (Metal by default; `--gpu-pack` on Vulkan, where one RADV iGPU showed a rare wrong block that the client refuses), the public Horner chains on the CPU; sessions waiting for the same weights are packed in one pass. Queries are native mod `q`, as in the `hfhss` Rust module, whose Lean states completeness and soundness of this direct relation; the C++ port is not itself verified.
+One session key per row (`Everyday80` `n = 2048`, 54 KiB, the default for this mode; `DPW_SECURITY=128` for `Standard128`, 108 KiB), no hint stored by the worker, and an answer of packed `b*` alone, which the client checks with a private sketch before reading its secret. The worker computes the key-dependent part ahead of the queries. The matmul and the packing blocks run on the GPU (Metal and Vulkan; a Vulkan device counts a block when two runs agree, because one RADV iGPU returned a wrong one about once in 10000), the public Horner chains on the CPU; sessions waiting for the same weights are packed in one pass. Queries are native mod `q`, as in the `hfhss` Rust module, whose Lean states completeness and soundness of this direct relation; the C++ port is not itself verified.
 
 ### Dead-Drop Result Board (`llama-dark-pouw-worker --dead-drop`, `dead-drop.{h,cpp}`)
 Finished jobs leave AEAD-sealed outputs in fixed 4 KiB or 16 KiB slots of an epoch; a client picks its slot up later with one StreamReinsPIRe query (60.8 KiB up and 54 KiB of `b*` for 1024 slots of 16 KiB at `Everyday80`) without telling the board holder which slot. Before reading its secret the client requires either byte-equal answers from two mirrors (sound if one is honest) or, when it holds the board, a secret sketch. A single mirror with neither is refused.
@@ -36,7 +36,7 @@ Routes hooked `PTQ1_0` projections through a zero-custodian RLWE pipeline inside
 
 ## Measured Benchmarks
 
-All figures below come from `Ternary-Bonsai-2.5-27B` runs recorded in [`DARK_POUW_ARCHITECTURE.md`](DARK_POUW_ARCHITECTURE.md).
+All figures below come from `Ternary-Bonsai-2.5-27B` and `Ternary-Bonsai-2-2B` runs recorded in [`DARK_POUW_ARCHITECTURE.md`](DARK_POUW_ARCHITECTURE.md).
 
 | Workload & Hardware | Scheme / Profile | Measured Result | Verification / Notes |
 | --- | --- | ---: | ---: |
@@ -50,8 +50,11 @@ All figures below come from `Ternary-Bonsai-2.5-27B` runs recorded in [`DARK_POU
 | Apple M2 Max `DPW_UNMASK=rlwe` (`K=5120`, 27B layer 0) | Zero-custodian RLWE + `ClientSettledSketch` | **`~0.12 ms`** (`< 0.2 ms`) thin settle | `70` calls / `14` groups / `3,136` settlements · exact greedy match |
 | Apple M2 Max, two processes, 27B layer 0, `DPW_UNMASK=stream` `Everyday80` | Metal worker + CPU client | **`5.2 s` per pass** · `13.9 MiB` `b*` down | Exact greedy match · `140` settlements · rel. error `0.026` |
 | Same, `Standard128` | `n = 4096` | **`38 s` per pass** · `29.1 MiB` down | Exact greedy match · `224` settlements · rel. error `0.037` |
-| Radeon 890M, two processes, 27B layer 0, `Everyday80` | RADV worker, `--gpu-pack` (CPU packing: `26-28 s`) | **`11.4-12.2 s` per pass** | Completed runs match exactly; some runs abort on a refused wrong block (open) |
-| Same, `Standard128`, `--gpu-pack` (CPU packing: `137 s`) | `n = 4096` | **`69 s` per pass** | `224` settlements · same open issue |
+| Radeon 890M, two processes, 27B layer 0, `Everyday80` | RADV worker, GPU packing (CPU packing: `26-28 s`) | **`15.9 s` per pass** | Exact greedy match · a block counts when two runs agree (one run: `11.4-12.2 s`) |
+| Same, `Standard128` (CPU packing: `137 s`) | `n = 4096` | **`94.5 s` per pass** | `224` settlements · same (one run: `69 s`) |
+| Radeon 890M, two processes, all 24 layers of Bonsai-2-2B (429 MB), question answering | RADV worker, GPU packing, `Everyday80` | **`116 s` per token** (`0.009` tokens/s) | `The capital of France is Paris.` · exact greedy tokens of the unhooked run (43 tokens/s) · `1998` settlements · `6.2 s` per layer per pass |
+| Same, second question | | **`116 s` per token** (`0.009` tokens/s) | `There are **six** r's in strawberry.` (the model's own count) · exact greedy tokens of the unhooked run · `3330` settlements · `5.5 s` per layer per pass |
+| Apple M2 Max, same, all 24 layers of Bonsai-2-2B | Metal worker | **`36 s` per token** (`0.028` tokens/s) | Exact greedy match (`The capital of France is Paris.`) · `1998` settlements · `115 s` client sketch build |
 | Dead-drop pickup, 1024 x 16 KiB, M2 Max | `Everyday80` / `Standard128` | **`~30 ms` / `~57 ms`** server | `60.8` / `114.8 KiB` up · `54 KiB` `b*` · tampered mirror refused, `sk_reads = 0` |
 | Apple M2 Max client, RDNA3.5 worker, Wi-Fi LAN, `Everyday80` | `3.3 MiB` up / `13.9 MiB` down | `~29 s` per pass | Exact greedy match |
 | Apple M2 Max 27B GGUF `DPW_SCHEME=lpn DPW_NONLIN=1` | Sealed LPN + 3-proc nonlin | **`3,068,928` MAC-auth elems** | Exact greedy match · `0` rekeys · SiLU `max_abs_err = 0.000090` |

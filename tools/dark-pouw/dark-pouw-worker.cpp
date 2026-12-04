@@ -3,10 +3,10 @@
 // connection at a time. It never receives a secret key or a plaintext activation.
 //
 //   llama-dark-pouw-worker --model m.gguf [--host 127.0.0.1] [--port 0] [--port-file path] [--mode any|stream|zc|lpn]
-//                          [--no-prestage] [--no-gpu] [--gpu-pack|--cpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]
+//                          [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]
 //                          [--inject-fault-call n] [--once] [--verbose] [--dead-drop]
 //
-// --gpu-pack computes the stream packing blocks on the GPU (default with Metal, opt-in with Vulkan).
+// The stream packing blocks are computed on the GPU; --no-gpu-pack computes them on the CPU (same blocks, for timing).
 //
 // --dead-drop adds the dead-drop board (dead-drop.h): epochs outlive connections, several clients may stay connected,
 // and --model is optional. With --once the worker exits when its last client has left.
@@ -73,7 +73,7 @@ struct model_file {
 
 [[noreturn]] void usage() {
     fprintf(stderr, "usage: llama-dark-pouw-worker --model m.gguf [--host h] [--port p] [--port-file f] [--mode any|stream|zc|lpn]\n"
-                    "       [--no-prestage] [--no-gpu] [--gpu-pack|--cpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]\n"
+                    "       [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]\n"
                     "       [--inject-fault-call n] [--once] [--verbose] [--dead-drop]\n");
     exit(2);
 }
@@ -97,8 +97,7 @@ int main(int argc, char ** argv) {
         else if (a == "--mode") opt.mode = value();
         else if (a == "--no-prestage") opt.prestage = false;
         else if (a == "--no-gpu") use_gpu = false;
-        else if (a == "--cpu-pack") opt.stream_gpu = false;
-        else if (a == "--gpu-pack") opt.stream_gpu = true;
+        else if (a == "--no-gpu-pack") opt.stream_gpu = false;
         else if (a == "--pack-batch-rows") opt.pack_batch_rows = atoi(value().c_str());
         else if (a == "--weight-cache-mb") opt.weight_cache_mb = atoi(value().c_str());
         else if (a == "--threads") set_threads(atoi(value().c_str()));

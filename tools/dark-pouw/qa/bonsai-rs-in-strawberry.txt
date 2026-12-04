@@ -1,0 +1,23 @@
+<|im_start|>user
+How many r's are in berry?<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+There are two r's in berry.<|im_end|>
+<|im_start|>user
+How many r's are in error?<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+There are three r's in error.<|im_end|>
+<|im_start|>user
+How many r's are in strawberry?<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

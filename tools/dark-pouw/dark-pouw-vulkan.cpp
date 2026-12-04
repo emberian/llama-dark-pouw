@@ -2407,6 +2407,12 @@ void stream_dev_close(stream_dev * d) {
     delete d;
 }
 
+int stream_dev_block_runs(const stream_dev *) {
+    // One RADV iGPU (Radeon 890M, Mesa 26.0) returned a wrong block about once in 10000, alone and beside other queues:
+    // the first kernel of the block mis-executed in one workgroup (DARK_POUW_ARCHITECTURE.md). Two equal runs are required.
+    return 2;
+}
+
 stream_dev * stream_dev_open(gpu_ctx * parent, std::string & err) {
     if (!parent) {
         err = "no Vulkan context";

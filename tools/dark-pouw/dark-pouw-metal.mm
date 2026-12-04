@@ -1157,6 +1157,8 @@ stream_dev * stream_dev_open(gpu_ctx * ctx, std::string & err) {
 
 void stream_dev_close(stream_dev * d) { delete d; }
 
+int stream_dev_block_runs(const stream_dev *) { return 1; }
+
 stream_buf * stream_buf_new(stream_dev * d, size_t bytes, std::string & err) {
     @autoreleasepool {
         id<MTLBuffer> b = [d->dev newBufferWithLength:std::max<size_t>((bytes + 15) / 16 * 16, 16) options:MTLResourceStorageModeShared];

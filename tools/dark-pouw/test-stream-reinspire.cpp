@@ -2,14 +2,22 @@
 // and queries before any secret-key read, one use of a (row, layer) pair, the GPU limb scan against the CPU product,
 // and the wire packing.
 //   llama-dark-pouw-test-stream [--profiles]   (--profiles also runs one block at the production ring degrees)
+//   llama-dark-pouw-test-stream --soak <blocks> [alone]
+//       (the GPU block engine over many blocks, beside the scans of the query path or alone on the GPU)
+
 #include "dpw-split.h"
 #ifdef DPW_HAVE_GPU
 #include "stream-gpu.h"
 #endif
 
+#include <algorithm>
+#include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
+#include <thread>
 
 using namespace dpw;
 
@@ -389,13 +397,189 @@ static void wire_roundtrip() {
     CHECK(sign_extend((uint64_t) -5, 40) == -5);
 }
 
+// A device that repeats blocks computes a block again when two runs differ. With the first k runs of every block made
+// wrong (DPW_STREAM_FAULT_RUNS), none comes back wrong.
+static void engine_repeats() {
+#ifdef DPW_HAVE_GPU
+    std::string err;
+    gpu_ctx * g = gpu_init(err);
+    if (!g) {
+        printf("[skip] repeated blocks: %s\n", err.c_str());
+        return;
+    }
+    const stream_params p = stream_params::insecure_test(256);
+    std::mt19937_64 rng(31415);
+    const zc_weight w = random_weight(700, 600, 127, rng);
+    std::vector<uint64_t> a(2 * (size_t) p.n);
+    for (auto & v : a) v = rng() % ZC_Q_RLWE;
+    std::vector<uint64_t> clean[2];
+    std::unique_ptr<stream_block_engine> engine = stream_gpu::open(g, err);
+    CHECK(engine && engine->chain_inputs(p.n, a, stream_weight(&w), 0, clean, err));
+    if (engine && static_cast<stream_gpu &>(*engine).block_runs() > 1) {
+        for (int k = 1; k <= 2; ++k) {
+            engine.reset();
+            setenv("DPW_STREAM_FAULT_RUNS", std::to_string(k).c_str(), 1);
+            engine = stream_gpu::open(g, err);
+            unsetenv("DPW_STREAM_FAULT_RUNS");
+            CHECK(engine != nullptr);
+            if (!engine) break;
+            std::vector<uint64_t> out[2];
+            CHECK(engine->chain_inputs(p.n, a, stream_weight(&w), 0, out, err));
+            CHECK(out[0] == clean[0] && out[1] == clean[1]);
+            CHECK(static_cast<stream_gpu &>(*engine).recomputed == 1);
+        }
+        printf("[run] the device takes two runs per block: a wrong run is computed again until two agree\n");
+    } else {
+        printf("[skip] repeated blocks: the device takes one run per block\n");
+    }
+    engine.reset();
+    gpu_free(g);
+#else
+    printf("[skip] repeated blocks: no GPU backend\n");
+#endif
+}
+
+// The GPU block engine over many blocks, with the scans of the query path beside it unless `alone`, as the worker runs them:
+// the packer thread's block kernels, the PTQ1_0 int8 GEMM of the miner context and the mod-q scan of a second engine. Every
+// block must equal its first result. On one RADV iGPU (Radeon 890M) the device returned a wrong block about once in 10000;
+// such a device computes a block until two runs agree, and `recomputed` counts them (DARK_POUW_ARCHITECTURE.md).
+static bool soak(long blocks, bool beside) {
+#ifdef DPW_HAVE_GPU
+    std::string err;
+    gpu_ctx * g = gpu_init(err);
+    if (!g) {
+        printf("[skip] soak: %s\n", err.c_str());
+        return true;
+    }
+    std::unique_ptr<stream_block_engine> pack = stream_gpu::open(g, err);
+    if (!pack) {
+        fprintf(stderr, "%s\n", err.c_str());
+        gpu_free(g);
+        return false;
+    }
+    std::unique_ptr<stream_block_engine> scan_engine = stream_gpu::open(g, err);
+    if (!scan_engine) {
+        fprintf(stderr, "%s\n", err.c_str());
+        pack.reset();
+        gpu_free(g);
+        return false;
+    }
+    stream_gpu & sg = static_cast<stream_gpu &>(*scan_engine);
+    const stream_gpu & pk = static_cast<stream_gpu &>(*pack);
+    std::mt19937_64 rng(20261203);
+    const stream_params p = stream_params::everyday80();
+    const int n = p.n, nb = p.blocks(10240);
+    // one public K-chunk: K = 5120, 10240 outputs = five blocks
+    const int64_t k = 5120, cols = 10240;
+    const zc_weight w = random_weight(k, cols, 127, rng);
+    std::vector<uint64_t> a_specs((size_t) ((k + n - 1) / n) * 2 * n);
+    for (auto & v : a_specs) v = rng() % ZC_Q_RLWE;
+    std::shared_ptr<void> dev;
+    std::vector<uint64_t> ref[5][2];
+    auto block = [&](int jb, std::vector<uint64_t> out[2]) {
+        stream_weight sw(&w);
+        sw.dev = &dev;
+        return pack->chain_inputs(n, a_specs, sw, jb, out, err);
+    };
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int jb = 0; jb < nb; ++jb) {
+            std::vector<uint64_t> out[2];
+            CHECK(block(jb, out));
+            for (int ch = 0; ch < 2; ++ch) {
+                CHECK(out[ch].size() == (size_t) (n / 2) * n && *std::min_element(out[ch].begin(), out[ch].end()) < STREAM_Q);
+                if (pass == 0) ref[jb][ch] = out[ch];
+                else CHECK(out[ch] == ref[jb][ch]); // two passes agree before the soak counts
+            }
+        }
+    }
+    CHECK(dev != nullptr);
+    // the query path beside it: the int8 GEMM of the miner context on a PTQ1_0 chunk, and the mod-q scan on the second engine
+    std::vector<uint8_t> ptq((size_t) cols * (k / R) * PTQ1_BLOCK_BYTES);
+    for (auto & v : ptq) v = (uint8_t) rng();
+    tern_weight tw;
+    tern_weight_from_ptq1(ptq.data(), k, cols, 1, tw);
+    std::vector<zc_weight> parts;
+    split_weight(tern_weight_kn(tw), k, cols, 8, 1, parts);
+    std::unique_ptr<chunk_scan> scan(new chunk_scan(g, tw, parts[0], 0, 1));
+    CHECK(scan->on_gpu());
+    const size_t rows = 5;
+    std::vector<int64_t> b(rows * (size_t) parts[0].k), b8(rows * (size_t) k);
+    for (auto & v : b) v = (int64_t) (rng() % STREAM_Q) - (int64_t) (STREAM_Q / 2);
+    for (auto & v : b8) v = (int64_t) (rng() % STREAM_Q) - (int64_t) (STREAM_Q / 2);
+    std::vector<__int128> yref, y;
+    exact_scan_cpu(b.data(), rows, parts[0], yref);
+    std::shared_ptr<void> dev8;
+    stream_weight w8(&w);
+    w8.dev = &dev8;
+    std::vector<uint64_t> qref, q;
+    CHECK(sg.scan(w8, b8.data(), rows, qref, err));
+    std::atomic<bool> stop{false};
+    long scans = 0, wrong_scans = 0;
+    std::thread query;
+    if (beside) query = std::thread([&] {
+        std::string e;
+        for (;;) {
+            if (stop.load()) return;
+            if (!scan->run(b.data(), rows, y, e) || !sg.scan(w8, b8.data(), rows, q, e)) {
+                fprintf(stderr, "soak: scan beside the engine failed: %s\n", e.c_str());
+                return;
+            }
+            ++scans;
+            wrong_scans += (y != yref) + (q != qref);
+        }
+    });
+    long bad = 0;
+    const double t0 = now_ms();
+    for (long it = 0; it < blocks; ++it) {
+        const int jb = (int) (it % nb);
+        std::vector<uint64_t> out[2];
+        CHECK(block(jb, out));
+        if (out[0] != ref[jb][0] || out[1] != ref[jb][1]) {
+            ++bad;
+            fprintf(stderr, "soak: block %ld (block %d of the weight) differs from its first result\n", it, jb);
+        }
+        if ((it + 1) % 1000 == 0) {
+            printf("[soak] %ld blocks, %ld wrong, %ld computed again (runs differed), %.1f ms/block; beside them %ld scans, %ld wrong\n", it + 1, bad,
+                   pk.recomputed, (now_ms() - t0) / (it + 1), scans, wrong_scans);
+            fflush(stdout);
+        }
+    }
+    stop = true;
+    if (query.joinable()) query.join();
+    printf("[soak] %s: %ld blocks on %s (%s), %ld wrong, %ld computed again (runs differed); %ld scans beside them, %ld wrong\n",
+           bad || wrong_scans ? "FAIL" : "ok", blocks, gpu_desc(g).c_str(), beside ? "beside the scans" : "alone", bad, pk.recomputed, scans, wrong_scans);
+    fflush(stdout);
+    dev.reset();
+    dev8.reset(); // the device copies go before the engines that own their devices
+    scan.reset();
+    scan_engine.reset();
+    pack.reset();
+    gpu_free(g);
+    return bad == 0 && wrong_scans == 0;
+#else
+    (void) blocks;
+    (void) beside;
+    printf("[skip] soak: no GPU backend\n");
+    return true;
+#endif
+}
+
 int main(int argc, char ** argv) {
+    if (argc > 2 && !strcmp(argv[1], "--soak")) {
+        if (!soak(atol(argv[2]), !(argc > 3 && !strcmp(argv[3], "alone")))) {
+            printf("llama-dark-pouw-test-stream soak FAIL\n");
+            return 1;
+        }
+        printf("llama-dark-pouw-test-stream soak PASS\n");
+        return 0;
+    }
     wire_roundtrip();
     protocol(stream_params::insecure_test(64), 256, 150, 64, 3, true);
     protocol(stream_params::insecure_test(32), 128, 32, 100, 1, true);
     protocol(stream_params::insecure_test(64), 128, 70, 64, 40, false); // rows split across threads
     scan_parity();
     batched_sessions();
+    engine_repeats();
     engine_parity(stream_params::insecure_test(256), 700, 600, 300, 3);
     if (argc > 1 && !strcmp(argv[1], "--profiles")) {
         protocol(stream_params::everyday80(), 5120, 2048, 1024, 1, true);

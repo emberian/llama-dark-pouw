@@ -171,6 +171,9 @@ enum stream_kernel { SK_COL = 0, SK_DFT, SK_OUT, SK_SCAN, SK_COUNT };
 
 stream_dev * stream_dev_open(gpu_ctx * ctx, std::string & err);
 void stream_dev_close(stream_dev * d);
+// Runs that a block needs before it counts: 2 on a device that has shown rare wrong results (the block is computed again
+// until two runs agree), else 1.
+int stream_dev_block_runs(const stream_dev * d);
 // Device storage. stream_buf_write and stream_buf_read copy through host memory.
 stream_buf * stream_buf_new(stream_dev * d, size_t bytes, std::string & err);
 void stream_buf_free(stream_buf * b);

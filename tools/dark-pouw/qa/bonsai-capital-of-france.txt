@@ -1,0 +1,23 @@
+<|im_start|>user
+What is the capital of Germany? Answer in one short sentence.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+The capital of Germany is Berlin.<|im_end|>
+<|im_start|>user
+What is the capital of Italy? Answer in one short sentence.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+The capital of Italy is Rome.<|im_end|>
+<|im_start|>user
+What is the capital of France? Answer in one short sentence.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

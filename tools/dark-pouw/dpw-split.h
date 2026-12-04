@@ -141,13 +141,8 @@ struct miner_options {
     bool prestage = true;       // compute H' vec(ksk) of the registered groups before their queries arrive
     int64_t fault_call = 0;     // > 0: flip one bit in the answer to this query (testing)
     int zc_expand_mb = 8192;
-    // compute the stream chain inputs on the GPU. Off by default on Vulkan: on one RADV iGPU the kernels returned a wrong
-    // block about once in 20000, which the client refuses (DARK_POUW_ARCHITECTURE.md).
-#ifdef DPW_HAVE_METAL
+    // compute the stream chain inputs on the GPU (the kernels equal the CPU; the worker's --no-gpu-pack packs on the CPU)
     bool stream_gpu = true;
-#else
-    bool stream_gpu = false;
-#endif
     int pack_batch_rows = 256;  // pack the same group for several waiting sessions in one pass, up to this many rows
     int weight_cache_mb = 2048; // device copies of public weights kept between packs
     bool verbose = false;

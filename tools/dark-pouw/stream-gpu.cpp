@@ -3,6 +3,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace dpw {
@@ -49,6 +50,8 @@ std::unique_ptr<stream_gpu> stream_gpu::open(gpu_ctx * ctx, std::string & err) {
     if (!d) return nullptr;
     std::unique_ptr<stream_gpu> g(new stream_gpu());
     g->dev = d;
+    g->runs = std::max(1, stream_dev_block_runs(d));
+    if (const char * v = getenv("DPW_STREAM_FAULT_RUNS")) g->fault_runs = atoi(v);
     return g;
 }
 
@@ -129,17 +132,30 @@ bool stream_gpu::chain_inputs(int n, const std::vector<uint64_t> & a_specs, cons
     if (!t->s || !t->o) return false;
     const auto pw = device_weight(w, err);
     if (!pw) return false;
-    for (uint32_t limb = 0; limb < 2; ++limb) {
-        const uint32_t col[4] = {(uint32_t) jb, (uint32_t) w.n, (uint32_t) w.k, limb | (pw->wide ? 2u : 0u)};
-        const uint32_t none[4] = {0, 0, 0, 0}, rec[4] = {limb, 0, 0, 0};
-        if (!stream_dispatch(dev, SK_COL, n, {t->tab.get(), t->s.get(), pw->w.get(), t->aspec.get()}, col, (uint32_t) n, 1, &kernel_ms, err) ||
-            !stream_dispatch(dev, SK_DFT, n, {t->tab.get(), t->s.get()}, none, (uint32_t) n, 1, &kernel_ms, err) ||
-            !stream_dispatch(dev, SK_OUT, n, {t->tab.get(), t->s.get(), t->o.get()}, rec, (uint32_t) n, 1, &kernel_ms, err)) {
+    // the device repeats the block until two runs agree (runs); a run that differs from the one before is never returned
+    std::vector<uint64_t> flat, previous;
+    int attempt;
+    for (attempt = 1;; ++attempt) {
+        for (uint32_t limb = 0; limb < 2; ++limb) {
+            const uint32_t col[4] = {(uint32_t) jb, (uint32_t) w.n, (uint32_t) w.k, limb | (pw->wide ? 2u : 0u)};
+            const uint32_t none[4] = {0, 0, 0, 0}, rec[4] = {limb, 0, 0, 0};
+            if (!stream_dispatch(dev, SK_COL, n, {t->tab.get(), t->s.get(), pw->w.get(), t->aspec.get()}, col, (uint32_t) n, 1, &kernel_ms, err) ||
+                !stream_dispatch(dev, SK_DFT, n, {t->tab.get(), t->s.get()}, none, (uint32_t) n, 1, &kernel_ms, err) ||
+                !stream_dispatch(dev, SK_OUT, n, {t->tab.get(), t->s.get(), t->o.get()}, rec, (uint32_t) n, 1, &kernel_ms, err)) {
+                return false;
+            }
+        }
+        flat.resize(words);
+        if (!stream_buf_read(t->o.get(), flat.data(), 8 * words, err)) return false;
+        if (attempt <= fault_runs) flat[(size_t) attempt * 4099 % words] ^= 1; // each wrong run in another word
+        if (attempt >= runs && (runs == 1 || flat == previous)) break;
+        if (attempt == 8) {
+            err = "the device returned different results for 8 runs of one block";
             return false;
         }
+        previous.swap(flat);
     }
-    std::vector<uint64_t> flat(words);
-    if (!stream_buf_read(t->o.get(), flat.data(), 8 * words, err)) return false;
+    if (attempt > runs) ++recomputed;
     out[0].assign(flat.begin(), flat.begin() + words / 2);
     out[1].assign(flat.begin() + words / 2, flat.end());
     return true;
